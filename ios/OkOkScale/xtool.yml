@@ -1,0 +1,13 @@
+version: 1
+bundleID: com.juanr.okokscale
+infoPath: Info.plist
+iconPath: AppIcon.png
+resources:
+  - Resources/AppIcon20x20@2x.png
+  - Resources/AppIcon20x20@3x.png
+  - Resources/AppIcon29x29@2x.png
+  - Resources/AppIcon29x29@3x.png
+  - Resources/AppIcon60x60@2x.png
+  - Resources/AppIcon60x60@3x.png
+  - Resources/AppIcon76x76@2x.png
+  - Resources/AppIcon83.5x83.5@2x.png
