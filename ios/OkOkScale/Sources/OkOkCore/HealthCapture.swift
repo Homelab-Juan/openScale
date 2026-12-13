@@ -99,6 +99,14 @@ public struct HealthCaptureMetadata: Codable, Equatable, Sendable {
     public var measuredTimezone: String?
     /// UTC offset of the local wall time at capture, in seconds.
     public var measuredOffsetSeconds: Int
+    /// Opaque owner scope active at finalization (M10.8 Slice C),
+    /// or nil when the device was unpaired/unverified at capture.
+    /// Immutable local synchronization metadata: bound to this
+    /// measurement forever, never transmitted in the ingestion body,
+    /// never reassigned. Captures without a scope (unpaired at the
+    /// time, or pre-M10.8 records) stay local-only — they are never
+    /// adopted by a later pairing.
+    public var ownerScope: String?
 
     public init(
         profileSnapshot: HealthProfileSnapshot?,
@@ -107,7 +115,8 @@ public struct HealthCaptureMetadata: Codable, Equatable, Sendable {
         measuredInstant: String,
         measuredLocal: String,
         measuredTimezone: String?,
-        measuredOffsetSeconds: Int
+        measuredOffsetSeconds: Int,
+        ownerScope: String? = nil
     ) {
         self.profileSnapshot = profileSnapshot
         self.deviceSlot = deviceSlot
@@ -116,6 +125,7 @@ public struct HealthCaptureMetadata: Codable, Equatable, Sendable {
         self.measuredLocal = measuredLocal
         self.measuredTimezone = measuredTimezone
         self.measuredOffsetSeconds = measuredOffsetSeconds
+        self.ownerScope = ownerScope
     }
 
     /// Build capture metadata from the one captured instant. Every
@@ -127,7 +137,8 @@ public struct HealthCaptureMetadata: Codable, Equatable, Sendable {
         deviceSlot: String?,
         sourceWeightUnit: SourceWeightUnit?,
         from date: Date,
-        timeZone: TimeZone
+        timeZone: TimeZone,
+        ownerScope: String? = nil
     ) -> HealthCaptureMetadata {
         let fields = MeasuredTimeFields.capture(from: date, timeZone: timeZone)
         return HealthCaptureMetadata(
@@ -137,7 +148,8 @@ public struct HealthCaptureMetadata: Codable, Equatable, Sendable {
             measuredInstant: fields.instant,
             measuredLocal: fields.local,
             measuredTimezone: fields.timezone,
-            measuredOffsetSeconds: fields.offsetSeconds
+            measuredOffsetSeconds: fields.offsetSeconds,
+            ownerScope: ownerScope
         )
     }
 }

@@ -9,17 +9,22 @@ public struct CaptureContext: Equatable, Sendable {
     public var profileConfigStatus: ProfileConfigStatus
     public var unitPreferencesReported: String?
     public var deviceSlot: String?
+    /// Verified paired owner scope at finalization (M10.8), or nil
+    /// when unpaired/unverified — nil captures stay local-only.
+    public var ownerScope: String?
 
     public init(
         profile: ScaleProfile,
         profileConfigStatus: ProfileConfigStatus,
         unitPreferencesReported: String? = nil,
-        deviceSlot: String? = nil
+        deviceSlot: String? = nil,
+        ownerScope: String? = nil
     ) {
         self.profile = profile
         self.profileConfigStatus = profileConfigStatus
         self.unitPreferencesReported = unitPreferencesReported
         self.deviceSlot = deviceSlot
+        self.ownerScope = ownerScope
     }
 }
 
@@ -145,7 +150,8 @@ public final class MeasurementFinalizer: @unchecked Sendable {
             deviceSlot: context.deviceSlot,
             sourceWeightUnit: reading.sourceUnit,
             from: date,
-            timeZone: timeZone()
+            timeZone: timeZone(),
+            ownerScope: context.ownerScope
         )
         let measurement = OkOkMeasurement(
             id: UUID(),

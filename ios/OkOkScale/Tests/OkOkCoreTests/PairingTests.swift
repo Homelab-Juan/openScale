@@ -14,14 +14,32 @@ final class PairingTests: XCTestCase {
     private let token = "hpair_" + String(repeating: "a", count: 43)
     private let credential = PairingTests.canonicalCredential(0x62)
     private let oldCredential = PairingTests.canonicalCredential(0x63)
+    private let ownerScope = PairingTests.canonicalScope(0x64)
+    private let oldOwnerScope = PairingTests.canonicalScope(0x65)
+    private var newIdentity: PairedIdentity { PairedIdentity(credential: credential, ownerScope: ownerScope) }
+    private var oldIdentity: PairedIdentity { PairedIdentity(credential: oldCredential, ownerScope: oldOwnerScope) }
 
     /// Server-format credential: `hdev_` + RawURLEncoding(32 bytes).
     static func canonicalCredential(_ byte: UInt8) -> String {
+        canonicalSecret(prefix: "hdev_", byte)
+    }
+
+    /// Server-format owner scope: `hscope_` + RawURLEncoding(32 bytes).
+    static func canonicalScope(_ byte: UInt8) -> String {
+        canonicalSecret(prefix: "hscope_", byte)
+    }
+
+    private static func canonicalSecret(prefix: String, _ byte: UInt8) -> String {
         var encoded = Data(repeating: byte, count: 32).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
         while encoded.hasSuffix("=") { encoded.removeLast() }
-        return "hdev_" + encoded
+        return prefix + encoded
+    }
+
+    /// Canonical 201 exchange body for the new identity fixture.
+    var exchangeSuccessBody: String {
+        "{\"credential\":\"\(credential)\",\"ownerScope\":\"\(ownerScope)\"}"
     }
 
     // MARK: - Device slot
@@ -122,17 +140,24 @@ final class PairingTests: XCTestCase {
     // MARK: - Credential store (fake-backed semantics)
 
     func testInMemoryCredentialStoreCRUD() throws {
-        let store = InMemoryDeviceCredentialStore()
-        XCTAssertNil(try store.loadCredential())
-        XCTAssertFalse(store.hasCredential())
-        try store.saveCredential(oldCredential)
-        XCTAssertEqual(try store.loadCredential(), oldCredential)
-        XCTAssertTrue(store.hasCredential())
-        try store.saveCredential(credential)
-        XCTAssertEqual(try store.loadCredential(), credential)
-        try store.deleteCredential()
-        XCTAssertNil(try store.loadCredential())
-        XCTAssertFalse(store.hasCredential())
+        let store = InMemoryPairedIdentityStore()
+        XCTAssertNil(try store.loadIdentity())
+        XCTAssertEqual(try store.loadState(), .none)
+        XCTAssertFalse(store.hasVerifiedIdentity())
+        try store.saveIdentity(oldIdentity)
+        XCTAssertEqual(try store.loadIdentity(), oldIdentity)
+        XCTAssertTrue(store.hasVerifiedIdentity())
+        // Atomic replacement of the whole bundle.
+        try store.saveIdentity(newIdentity)
+        XCTAssertEqual(try store.loadIdentity(), newIdentity)
+        try store.deleteIdentity()
+        XCTAssertNil(try store.loadIdentity())
+        XCTAssertFalse(store.hasVerifiedIdentity())
+        // Invalid replacements never clobber stored state.
+        try store.saveIdentity(oldIdentity)
+        XCTAssertThrowsError(try store.saveIdentity(PairedIdentity(credential: "nope", ownerScope: ownerScope)))
+        XCTAssertThrowsError(try store.saveIdentity(PairedIdentity(credential: credential, ownerScope: "nope")))
+        XCTAssertEqual(try store.loadIdentity(), oldIdentity)
     }
 
     // MARK: - Exchange
@@ -152,19 +177,19 @@ final class PairingTests: XCTestCase {
         }
     }
 
-    private final class FailingSaveStore: DeviceCredentialStore, @unchecked Sendable {
+    private final class FailingSaveStore: PairedIdentityStore, @unchecked Sendable {
         private let lock = NSLock()
-        private var stored: String?
-        init(stored: String?) { self.stored = stored }
-        func saveCredential(_ credential: String) throws {
+        private var stored: PairedIdentity?
+        init(stored: PairedIdentity?) { self.stored = stored }
+        func saveIdentity(_ identity: PairedIdentity) throws {
             throw NSError(domain: "FailingSaveStore", code: 1, userInfo: nil)
         }
-        func loadCredential() throws -> String? {
+        func loadState() throws -> PairedIdentityLoadState {
             lock.lock()
             defer { lock.unlock() }
-            return stored
+            return stored.map(PairedIdentityLoadState.verified) ?? .none
         }
-        func deleteCredential() throws {
+        func deleteIdentity() throws {
             lock.lock()
             defer { lock.unlock() }
             stored = nil
@@ -179,27 +204,27 @@ final class PairingTests: XCTestCase {
 
     private func makeClient(
         transport: FakeTransport,
-        credentials: DeviceCredentialStore
+        credentials: PairedIdentityStore
     ) -> PairingClient {
         PairingClient(
             transport: transport,
             slotStore: InMemoryDeviceSlotStore(stored: slot),
-            credentialStore: credentials
+            identityStore: credentials
         )
     }
 
     private var baseURL: URL { URL(string: "https://recuerdos.example.com")! }
 
     func testExchangeSuccessStoresCredentialAndSendsSlot() async throws {
-        let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
         let transport = FakeTransport { _ in
-            (Data("{\"credential\":\"\(self.credential)\"}".utf8), self.httpResponse(status: 201))
+            (Data(self.exchangeSuccessBody.utf8), self.httpResponse(status: 201))
         }
         let client = makeClient(transport: transport, credentials: credentials)
 
         try await client.exchange(baseURL: baseURL, pairingToken: "  \(token)  ")
 
-        XCTAssertEqual(try credentials.loadCredential(), credential, "replaced only after successful exchange")
+        XCTAssertEqual(try credentials.loadIdentity(), newIdentity, "bundle replaced only after successful exchange")
         XCTAssertTrue(client.isPaired())
         XCTAssertEqual(transport.requests.count, 1)
         let request = try XCTUnwrap(transport.requests.first)
@@ -214,7 +239,7 @@ final class PairingTests: XCTestCase {
     }
 
     func testExchange401KeepsOldCredentialAndToken() async {
-        let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
         let transport = FakeTransport { _ in (Data(), self.httpResponse(status: 401)) }
         let client = makeClient(transport: transport, credentials: credentials)
 
@@ -228,7 +253,7 @@ final class PairingTests: XCTestCase {
         } catch {
             XCTFail("unexpected error \(error)")
         }
-        XCTAssertEqual(try? credentials.loadCredential(), oldCredential)
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity)
         XCTAssertEqual(transport.requests.count, 1, "never blindly retried")
     }
 
@@ -240,7 +265,7 @@ final class PairingTests: XCTestCase {
             (500, .rejected(.serverError(statusCode: 500))),
         ]
         for (status, expected) in cases {
-            let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
+            let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
             let transport = FakeTransport { _ in (Data(), self.httpResponse(status: status)) }
             let client = makeClient(transport: transport, credentials: credentials)
             do {
@@ -251,12 +276,12 @@ final class PairingTests: XCTestCase {
             } catch {
                 XCTFail("unexpected error \(error)")
             }
-            XCTAssertEqual(try? credentials.loadCredential(), oldCredential, "status \(status)")
+            XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity, "status \(status)")
         }
     }
 
     func testExchangeAmbiguousTimeoutDiscardsTokenKeepsOldCredential() async {
-        let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
         let transport = FakeTransport { _ in throw URLError(.timedOut) }
         let client = makeClient(transport: transport, credentials: credentials)
 
@@ -271,12 +296,12 @@ final class PairingTests: XCTestCase {
         } catch {
             XCTFail("unexpected error \(error)")
         }
-        XCTAssertEqual(try? credentials.loadCredential(), oldCredential)
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity)
         XCTAssertEqual(transport.requests.count, 1, "ambiguous outcome must never be retried blindly")
     }
 
     func testExchangeMalformed201Response() async {
-        let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
         let transport = FakeTransport { _ in (Data("not json".utf8), self.httpResponse(status: 201)) }
         let client = makeClient(transport: transport, credentials: credentials)
         do {
@@ -288,12 +313,12 @@ final class PairingTests: XCTestCase {
         } catch {
             XCTFail("unexpected error \(error)")
         }
-        XCTAssertEqual(try? credentials.loadCredential(), oldCredential)
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity)
     }
 
     func testExchangeBadCredentialFormatRejected() async {
-        let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
-        let transport = FakeTransport { _ in (Data(#"{"credential":"nope"}"#.utf8), self.httpResponse(status: 201)) }
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
+        let transport = FakeTransport { _ in (Data("{\"credential\":\"nope\",\"ownerScope\":\"\(self.ownerScope)\"}".utf8), self.httpResponse(status: 201)) }
         let client = makeClient(transport: transport, credentials: credentials)
         do {
             try await client.exchange(baseURL: baseURL, pairingToken: token)
@@ -303,13 +328,50 @@ final class PairingTests: XCTestCase {
         } catch {
             XCTFail("unexpected error \(error)")
         }
-        XCTAssertEqual(try? credentials.loadCredential(), oldCredential)
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity)
+    }
+
+    func testExchangeMissingOwnerScopeIsMalformedAndKeepsOldIdentity() async {
+        // M10.8: a 201 without ownerScope (e.g. an older server) must
+        // not enable synchronization or clobber the prior identity.
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
+        let transport = FakeTransport { _ in
+            (Data("{\"credential\":\"\(self.credential)\"}".utf8), self.httpResponse(status: 201))
+        }
+        let client = makeClient(transport: transport, credentials: credentials)
+        do {
+            try await client.exchange(baseURL: baseURL, pairingToken: token)
+            XCTFail("must throw")
+        } catch let error as PairingError {
+            XCTAssertEqual(error, .malformedResponse)
+            XCTAssertTrue(error.shouldDiscardPairingToken)
+        } catch {
+            XCTFail("unexpected error \(error)")
+        }
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity)
+    }
+
+    func testExchangeMalformedOwnerScopeRejected() async {
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
+        let transport = FakeTransport { _ in
+            (Data("{\"credential\":\"\(self.credential)\",\"ownerScope\":\"hscope_nope\"}".utf8), self.httpResponse(status: 201))
+        }
+        let client = makeClient(transport: transport, credentials: credentials)
+        do {
+            try await client.exchange(baseURL: baseURL, pairingToken: token)
+            XCTFail("must throw")
+        } catch let error as PairingError {
+            XCTAssertEqual(error, .malformedResponse)
+        } catch {
+            XCTFail("unexpected error \(error)")
+        }
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity)
     }
 
     func testExchangeStorageFailureKeepsOldCredential() async {
-        let credentials = FailingSaveStore(stored: oldCredential)
+        let credentials = FailingSaveStore(stored: oldIdentity)
         let transport = FakeTransport { _ in
-            (Data("{\"credential\":\"\(self.credential)\"}".utf8), self.httpResponse(status: 201))
+            (Data(self.exchangeSuccessBody.utf8), self.httpResponse(status: 201))
         }
         let client = makeClient(transport: transport, credentials: credentials)
         do {
@@ -322,16 +384,16 @@ final class PairingTests: XCTestCase {
         } catch {
             XCTFail("unexpected error \(error)")
         }
-        XCTAssertEqual(try? credentials.loadCredential(), oldCredential,
-                       "old credential must survive until a replacement is safely stored")
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity,
+                       "old identity must survive until a replacement is safely stored")
     }
 
     func testExchangeNonCanonicalCredentialRejected() async {
         // 43-char payload whose final char carries nonzero padding
         // bits: charset-valid but not canonical RawURLEncoding.
         let bad = "hdev_" + String(repeating: "a", count: 42) + "b"
-        let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
-        let transport = FakeTransport { _ in (Data("{\"credential\":\"\(bad)\"}".utf8), self.httpResponse(status: 201)) }
+        let credentials = InMemoryPairedIdentityStore(storedIdentity: oldIdentity)
+        let transport = FakeTransport { _ in (Data("{\"credential\":\"\(bad)\",\"ownerScope\":\"\(self.ownerScope)\"}".utf8), self.httpResponse(status: 201)) }
         let client = makeClient(transport: transport, credentials: credentials)
         do {
             try await client.exchange(baseURL: baseURL, pairingToken: token)
@@ -341,12 +403,12 @@ final class PairingTests: XCTestCase {
         } catch {
             XCTFail("unexpected error \(error)")
         }
-        XCTAssertEqual(try? credentials.loadCredential(), oldCredential)
+        XCTAssertEqual(try? credentials.loadIdentity(), oldIdentity)
     }
 
     func testExchangeInvalidServerURLMakesNoRequest() async {
         let transport = FakeTransport { _ in (Data(), self.httpResponse(status: 201)) }
-        let client = makeClient(transport: transport, credentials: InMemoryDeviceCredentialStore())
+        let client = makeClient(transport: transport, credentials: InMemoryPairedIdentityStore())
         do {
             try await client.exchange(baseURL: URL(string: "http://example.com")!, pairingToken: token)
             XCTFail("must throw")
@@ -361,7 +423,7 @@ final class PairingTests: XCTestCase {
 
     func testExchangeEmptyTokenMakesNoRequest() async {
         let transport = FakeTransport { _ in (Data(), self.httpResponse(status: 201)) }
-        let client = makeClient(transport: transport, credentials: InMemoryDeviceCredentialStore())
+        let client = makeClient(transport: transport, credentials: InMemoryPairedIdentityStore())
         do {
             try await client.exchange(baseURL: baseURL, pairingToken: "   ")
             XCTFail("must throw")
@@ -381,6 +443,7 @@ final class PairingTests: XCTestCase {
             XCTAssertFalse(surface.contains(token), "pairing token leaked into diagnostics", file: file, line: line)
             XCTAssertFalse(surface.contains(credential), "credential leaked into diagnostics", file: file, line: line)
             XCTAssertFalse(surface.contains(oldCredential), "old credential leaked into diagnostics", file: file, line: line)
+            XCTAssertFalse(surface.contains(ownerScope), "owner scope leaked into diagnostics", file: file, line: line)
         }
     }
 }

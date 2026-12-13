@@ -1,6 +1,7 @@
 #if canImport(SwiftUI)
 import Combine
 import Foundation
+import Network
 import OkOkCore
 
 /// Thrown by the finalizer commit closure when the history is
@@ -107,18 +108,63 @@ final class AppModel: ObservableObject {
         }
     })
 
-    // MARK: Recuerdos pairing (Slice F)
+    // MARK: Recuerdos pairing (Slice F) + durable sync (M10.8)
 
     private let deviceSlotStore = UserDefaultsDeviceSlotStore()
     /// Opaque slot minted/loaded once at launch; the same string is
     /// enrolled at pairing and stamped into every new capture.
     private let deviceSlot: String
-    private let credentialStore: DeviceCredentialStore = KeychainCredentialStore()
+    private let identityStore: PairedIdentityStore = KeychainPairedIdentityStore()
+    private let serverURLBox = ServerURLBox()
+    private let pathMonitor = NWPathMonitor()
+    private var pathAvailable = false
+    private var retryWakeupGeneration = 0
     private lazy var pairingClient = PairingClient(
         transport: URLSessionTransport(),
         slotStore: deviceSlotStore,
-        credentialStore: credentialStore
+        identityStore: identityStore
     )
+
+    /// Durable Health outbox (separate file from measurement
+    /// history; same protected directory). Created in `init` next
+    /// to the history store.
+    private let outboxStore: HealthOutboxStore
+    private lazy var reconciler = HealthOutboxReconciler(outbox: outboxStore)
+    private lazy var syncSender = HealthOutboxSender(
+        transport: URLSessionTransport(),
+        outbox: outboxStore,
+        identityStore: identityStore,
+        baseURLProvider: { [box = serverURLBox] in
+            box.urlString.flatMap(URL.init(string:))
+        },
+        onSyncingEventChange: { [weak self] eventId in
+            let parsed = eventId.flatMap(UUID.init(uuidString:))
+            Task { @MainActor [weak self] in self?.syncingEventId = parsed }
+        }
+    )
+
+    /// Latest durable outbox view (entries + receipts + pause flag).
+    @Published private(set) var syncSnapshot: HealthOutboxSnapshot = .empty
+    /// Generic sync-queue problems (never values/scopes/credentials).
+    @Published private(set) var syncMessage: String?
+    /// Event currently being uploaded, if any (drives "Syncing…").
+    @Published private(set) var syncingEventId: UUID?
+    @Published private(set) var isSyncRunning = false
+    /// A stored credential exists but is unverified for sync
+    /// (legacy M10.7 item or corrupt bundle): re-pair required.
+    @Published private(set) var pairedNeedsRepair = false
+    /// Last verified server acknowledgement, when known locally.
+    @Published private(set) var lastSyncedDate: Date?
+
+    var waitingSyncCount: Int { syncSnapshot.pendingCount + syncSnapshot.retryScheduledCount }
+    var retryingSyncCount: Int { syncSnapshot.retryScheduledCount }
+    var parkedSyncCount: Int { syncSnapshot.parkedCount }
+    var isAuthenticationPaused: Bool { syncSnapshot.authenticationPaused }
+    var hasOwnerScopeMismatch: Bool { syncSnapshot.hasOwnerScopeMismatch }
+
+    private static let nowMs = { Int64(Date().timeIntervalSince1970 * 1000) }
+    private static let genericOutboxErrorMessage =
+        "The sync queue couldn't be updated. Your weigh-ins are saved on this device and the queue file was left unchanged — they have not been lost."
 
     /// Normalized persisted Recuerdos base URL, nil until saved.
     @Published private(set) var savedServerURLString: String?
@@ -164,14 +210,16 @@ final class AppModel: ObservableObject {
             UserDefaults.standard.set(true, forKey: Self.profileConfiguredKey)
         }
         deviceSlot = deviceSlotStore.loadOrCreate()
+        outboxStore = HealthOutboxStore(fileURL: Self.healthOutboxFileURL())
         if let storedServerURL = UserDefaults.standard.string(forKey: Self.serverURLKey),
            let validated = RecuerdosServerURL.validatedBaseURL(from: storedServerURL) {
             savedServerURLString = validated.absoluteString
             serverURLDraft = validated.absoluteString
+            serverURLBox.urlString = validated.absoluteString
         } else {
             serverURLDraft = UserDefaults.standard.string(forKey: Self.serverURLKey) ?? ""
         }
-        isPaired = credentialStore.hasCredential()
+        isPaired = identityStore.hasVerifiedIdentity()
         if let raw = UserDefaults.standard.string(forKey: Self.unitKey),
            let unit = DisplayUnit(rawValue: raw) {
             displayUnit = unit
@@ -228,6 +276,16 @@ final class AppModel: ObservableObject {
         scanner.onReading = { [weak self] reading, generation in
             self?.handle(reading: reading, generation: generation)
         }
+
+        // M10.8 startup: classify any stored identity (legacy items
+        // need re-pairing), prime sync state, arm reachability,
+        // then reconcile crash-window captures and deliver.
+        refreshPairingStatus()
+        refreshSyncState()
+        startPathMonitor()
+        Task { @MainActor [weak self] in
+            await self?.synchronize()
+        }
     }
 
     // MARK: - Scanning
@@ -267,17 +325,42 @@ final class AppModel: ObservableObject {
         // scan; a failed commit keeps scanning so a later final
         // frame retries the same pending measurement.
         let outcome = finalizer.finalize(reading: reading, session: session, context: captureContext())
-        if case .finalized = outcome {
+        if case .finalized(let measurement) = outcome {
             scanner.stopScan()
             isScanning = false
             activeSession = nil
             activeScanGeneration = nil
+            // History is durable at this point. Queue the immutable
+            // payload (or a durable parked record) before any send.
+            enqueueFinalized(measurement)
+        }
+    }
+
+    /// Post-finalize sync trigger: durable enqueue first, delivery
+    /// second. An enqueue failure leaves the measurement saved
+    /// locally; startup reconciliation rebuilds the queue entry
+    /// from the immutable capture metadata.
+    private func enqueueFinalized(_ measurement: OkOkMeasurement) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try reconciler.enqueue(measurement, atMs: Self.nowMs())
+                syncMessage = nil
+            } catch {
+                syncMessage = Self.genericOutboxErrorMessage
+                refreshSyncState()
+                return
+            }
+            refreshSyncState()
+            await synchronize()
         }
     }
 
     /// Capture inputs frozen at finalization: current profile values,
     /// configured-vs-fabricated status, explicitly-set display unit
-    /// (U-56; a kg fallback is not an explicit choice), device slot.
+    /// (U-56; a kg fallback is not an explicit choice), device slot,
+    /// and the verified owner scope active right now (nil when
+    /// unpaired/unverified — such captures stay local-only forever).
     private func captureContext() -> CaptureContext {
         CaptureContext(
             profile: profile,
@@ -285,8 +368,13 @@ final class AppModel: ObservableObject {
             unitPreferencesReported: ProfileProvenance.unitPreferencesReported(
                 fromPersistedRawValue: UserDefaults.standard.string(forKey: Self.unitKey)
             ),
-            deviceSlot: deviceSlot
+            deviceSlot: deviceSlot,
+            ownerScope: verifiedIdentity()?.ownerScope
         )
+    }
+
+    private func verifiedIdentity() -> PairedIdentity? {
+        (try? identityStore.loadIdentity()) ?? nil
     }
 
     /// Save-first commit for finalized measurements: throws without
@@ -323,8 +411,167 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Sync-aware deletion (M10.8 Slice H):
+    /// - A delivered (synced) row is **never** deleted locally: the
+    ///   server copy cannot be deleted with a device credential,
+    ///   and removing the local row would falsely imply remote
+    ///   deletion. Owner-authorized tombstoning is a future
+    ///   session-authenticated Recuerdos capability.
+    /// - A queued row is discarded from the outbox first (durable
+    ///   receipt), so reconciliation can never resurrect it; only
+    ///   then is the local row removed. If the discard cannot be
+    ///   persisted, deletion is refused rather than orphaning a
+    ///   queue entry the user asked to delete.
+    /// - Local-only/legacy rows delete as before.
     func deleteMeasurement(_ measurement: OkOkMeasurement) {
+        refreshSyncState()
+        if let receipt = syncSnapshot.receipt(eventId: measurement.id.uuidString),
+           receipt.terminalState == .delivered {
+            syncMessage = "This weigh-in is already synced to Recuerdos, so it stays here as well — deleting it on this device would not delete it on the server."
+            return
+        }
+        if syncSnapshot.entry(eventId: measurement.id.uuidString) != nil {
+            do {
+                _ = try outboxStore.discard(eventId: measurement.id.uuidString, atMs: Self.nowMs())
+            } catch {
+                syncMessage = Self.genericOutboxErrorMessage
+                return
+            }
+        }
         mutateMeasurements { $0.removeAll { $0.id == measurement.id } }
+        refreshSyncState()
+    }
+
+    /// Explicit owner discard of a queued/parked upload (keeps the
+    /// local measurement; durably cancels the upload).
+    func discardFromUpload(_ measurement: OkOkMeasurement) {
+        do {
+            _ = try outboxStore.discard(eventId: measurement.id.uuidString, atMs: Self.nowMs())
+            syncMessage = nil
+        } catch {
+            syncMessage = Self.genericOutboxErrorMessage
+        }
+        refreshSyncState()
+    }
+
+    func syncStatus(for measurement: OkOkMeasurement) -> MeasurementSyncStatus {
+        MeasurementSyncStatus.classify(
+            measurement: measurement, snapshot: syncSnapshot, syncingEventId: syncingEventId)
+    }
+
+    func refreshSyncState() {
+        do {
+            syncSnapshot = try outboxStore.load()
+            lastSyncedDate = syncSnapshot.lastDeliveredAtMs.map {
+                Date(timeIntervalSince1970: Double($0) / 1000)
+            }
+        } catch {
+            syncMessage = Self.genericOutboxErrorMessage
+        }
+    }
+
+    /// Reconcile → enforce current scope → deliver. Single-flight:
+    /// concurrent triggers (launch, foreground, reachability,
+    /// enqueue, retry) coalesce; the post-delivery due check picks
+    /// up entries enqueued while a run was in flight.
+    private func synchronize() async {
+        guard !isSyncRunning else { return }
+        isSyncRunning = true
+        defer {
+            isSyncRunning = false
+            syncingEventId = nil
+            refreshSyncState()
+            scheduleRetryWakeup()
+        }
+        do {
+            _ = try reconciler.reconcile(measurements: measurements, atMs: Self.nowMs())
+            if let identity = verifiedIdentity() {
+                try outboxStore.applyVerifiedIdentity(
+                    ownerScope: identity.ownerScope, atMs: Self.nowMs(),
+                    clearAuthenticationPause: false)
+            }
+            syncMessage = nil
+        } catch {
+            syncMessage = Self.genericOutboxErrorMessage
+            refreshSyncState()
+            return
+        }
+        refreshSyncState()
+        _ = await syncSender.deliverEligible()
+        refreshSyncState()
+        if hasDueEligibleEntry() {
+            _ = await syncSender.deliverEligible()
+            refreshSyncState()
+        }
+    }
+
+    private func hasDueEligibleEntry() -> Bool {
+        guard let identity = verifiedIdentity(), !syncSnapshot.authenticationPaused else { return false }
+        return !syncSnapshot.eligibleEntries(ownerScope: identity.ownerScope, atMs: Self.nowMs()).isEmpty
+    }
+
+    /// Wake delivery when the earliest retry deadline passes while
+    /// the app stays active. Generation-guarded so stale timers
+    /// never fire extra sends; HTTP results remain authoritative.
+    private func scheduleRetryWakeup() {
+        retryWakeupGeneration += 1
+        let generation = retryWakeupGeneration
+        guard let identity = verifiedIdentity() else { return }
+        let next = syncSnapshot.entries
+            .filter { $0.ownerScope == identity.ownerScope && ($0.state == .pending || $0.state == .retryScheduled) }
+            .map(\.nextAttemptAtMs)
+            .min()
+        guard let next, next > Self.nowMs() else { return }
+        let delayMs = next - Self.nowMs()
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+            guard let self, generation == retryWakeupGeneration else { return }
+            await synchronize()
+        }
+    }
+
+    /// "Retry now": an explicit user retry resumes entries paused
+    /// for the currently verified scope (fresh pairing or the
+    /// crash-window between Keychain save and queue update), then
+    /// reconciles and delivers. A still-revoked credential simply
+    /// 401s again and re-pauses — nothing is discarded.
+    func retrySyncNow() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let identity = verifiedIdentity() {
+                try? outboxStore.applyVerifiedIdentity(
+                    ownerScope: identity.ownerScope, atMs: Self.nowMs(),
+                    clearAuthenticationPause: true)
+            }
+            await synchronize()
+        }
+    }
+
+    /// Foreground trigger (scenePhase → active in the view).
+    /// Correctness never depends on background execution: delivery
+    /// is foreground + reachability driven, guaranteed no-loss,
+    /// never timely (force-quit disables any background work).
+    func appDidEnterForeground() {
+        Task { @MainActor [weak self] in
+            await self?.synchronize()
+        }
+    }
+
+    /// Reachability trigger only: an unavailable→available edge
+    /// starts a delivery attempt; the HTTP result is authoritative.
+    private func startPathMonitor() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let becameAvailable = satisfied && !pathAvailable
+                pathAvailable = satisfied
+                if becameAvailable {
+                    await synchronize()
+                }
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "com.juanr.okokscale.pathmonitor"))
     }
 
     /// Save-first mutation: the store commits (and verifies) the new history
@@ -449,11 +696,39 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.set(validated.absoluteString, forKey: Self.serverURLKey)
         savedServerURLString = validated.absoluteString
         serverURLDraft = validated.absoluteString
+        serverURLBox.urlString = validated.absoluteString
         serverURLSaveErrorMessage = nil
     }
 
+    /// Paired = verified bundle only. Legacy credential-only items
+    /// (and corrupt bundles) surface as `pairedNeedsRepair`:
+    /// synchronization stays disabled until the owner pairs again
+    /// through Recuerdos Settings. A corrupt bundle is deleted —
+    /// the one sanctioned no-replacement deletion, since its state
+    /// is irrecoverably inconsistent.
     func refreshPairingStatus() {
-        isPaired = credentialStore.hasCredential()
+        do {
+            switch try identityStore.loadState() {
+            case .verified:
+                isPaired = true
+                pairedNeedsRepair = false
+            case .none:
+                isPaired = false
+                pairedNeedsRepair = false
+            case .unverifiedLegacyCredential:
+                isPaired = false
+                pairedNeedsRepair = true
+            case .corrupt:
+                isPaired = false
+                pairedNeedsRepair = true
+                try? identityStore.deleteIdentity()
+            }
+        } catch {
+            // Transient storage failure (e.g. Keychain locked):
+            // report unpaired without destroying anything.
+            isPaired = false
+            pairedNeedsRepair = false
+        }
     }
 
     /// Exchange a pasted one-time pairing token for a device
@@ -472,14 +747,29 @@ final class AppModel: ObservableObject {
         do {
             try await pairingClient.exchange(baseURL: baseURL, pairingToken: token)
             refreshPairingStatus()
-            pairingMessage = "Paired with Recuerdos. Measurements will sync in a later update."
+            // Apply the new verified scope to the retained queue
+            // (same scope resumes; different scope parks the old
+            // queue as mismatch), then deliver what is eligible.
+            if let identity = verifiedIdentity() {
+                do {
+                    try outboxStore.applyVerifiedIdentity(
+                        ownerScope: identity.ownerScope, atMs: Self.nowMs(),
+                        clearAuthenticationPause: true)
+                    syncMessage = nil
+                } catch {
+                    syncMessage = Self.genericOutboxErrorMessage
+                }
+            }
+            refreshSyncState()
+            pairingMessage = "Paired with Recuerdos. New weigh-ins will sync automatically when a connection is available."
+            Task { @MainActor [weak self] in await self?.synchronize() }
             return .tokenDiscarded
         } catch let error as PairingError {
             if error == .credentialStorageFailed {
                 // The server exchange already revoked the previous
                 // credential atomically; the locally stored copy is
                 // dead. Remove it so Paired state stays truthful.
-                try? credentialStore.deleteCredential()
+                try? identityStore.deleteIdentity()
             }
             pairingMessage = error.userMessage
             refreshPairingStatus()
@@ -495,9 +785,10 @@ final class AppModel: ObservableObject {
     /// stays active until revoked in Recuerdos; pairing again (with
     /// a fresh token) replaces it there atomically.
     func removeStoredCredential() {
-        try? credentialStore.deleteCredential()
+        try? identityStore.deleteIdentity()
         refreshPairingStatus()
-        pairingMessage = "Credential removed from this device. To reconnect, generate a fresh pairing token in Recuerdos Settings and pair again."
+        refreshSyncState()
+        pairingMessage = "Credential removed from this device. Queued weigh-ins stay on this device and won't upload until you pair again with a fresh token from Recuerdos Settings."
     }
 
     // MARK: - Persistence
@@ -519,6 +810,34 @@ final class AppModel: ObservableObject {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("OkOkScale", isDirectory: true)
         return dir.appendingPathComponent("measurements.json")
+    }
+
+    /// Outbox lives beside the history in the same protected
+    /// directory, under its own filename/backup/quarantine set.
+    private static func healthOutboxFileURL() -> URL {
+        measurementsFileURL().deletingLastPathComponent()
+            .appendingPathComponent("health-outbox.json")
+    }
+}
+
+/// Thread-safe holder for the configured base URL so the sender's
+/// `@Sendable` provider closure never captures the `@MainActor`
+/// model. Holds only the non-secret URL string.
+private final class ServerURLBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: String?
+
+    var urlString: String? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            stored = newValue
+            lock.unlock()
+        }
     }
 }
 #endif

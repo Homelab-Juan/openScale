@@ -25,13 +25,15 @@ final class MeasurementFinalizerTests: XCTestCase {
         age: Int = 41,
         isMale: Bool = false,
         heightCm: Float = 167,
-        status: ProfileConfigStatus = .userConfigured
+        status: ProfileConfigStatus = .userConfigured,
+        ownerScope: String? = nil
     ) -> CaptureContext {
         CaptureContext(
             profile: ScaleProfile(age: age, isMale: isMale, heightCm: heightCm),
             profileConfigStatus: status,
             unitPreferencesReported: nil,
-            deviceSlot: slot
+            deviceSlot: slot,
+            ownerScope: ownerScope
         )
     }
 
@@ -265,13 +267,23 @@ final class MeasurementFinalizerTests: XCTestCase {
         guard case .finalized(let measurement) = finalizer.finalize(
             reading: finalReading(sourceUnit: .lb),
             session: session,
-            context: context()
+            context: context(ownerScope: "hscope_frozenatscope00000000000000000000000000001")
         ) else { return XCTFail("must finalize") }
 
         let capture = measurement.capture
         XCTAssertEqual(measurement.date, fixedDate)
         XCTAssertEqual(capture?.sourceWeightUnit, .lb)
         XCTAssertEqual(capture?.deviceSlot, slot)
+        XCTAssertEqual(capture?.ownerScope, "hscope_frozenatscope00000000000000000000000000001",
+                       "owner scope frozen at finalization")
+        // A later session captured unpaired stays unscoped forever.
+        let session2 = finalizer.beginSession()
+        guard case .finalized(let unscoped) = finalizer.finalize(
+            reading: finalReading(),
+            session: session2,
+            context: context()
+        ) else { return XCTFail("must finalize") }
+        XCTAssertNil(unscoped.capture?.ownerScope, "unpaired capture carries no scope and is never adopted later")
         XCTAssertEqual(capture?.measuredInstant, "2026-01-15T07:30:00.123Z")
         XCTAssertEqual(capture?.measuredLocal, "2026-01-15T08:30:00.123")
         XCTAssertEqual(capture?.measuredTimezone, "Europe/Madrid")

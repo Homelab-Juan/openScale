@@ -45,61 +45,16 @@ public enum RecuerdosServerURL {
     public static func exchangeURL(base: URL) -> URL {
         base.appendingPathComponent("api/v1/health/pairing-tokens/exchange", isDirectory: false)
     }
-}
 
-/// Storage for the long-lived device credential. Implementations
-/// must keep the credential out of UserDefaults/files/logs; the
-/// production implementation is iOS Keychain (app target). Errors
-/// never carry the credential value.
-public protocol DeviceCredentialStore: Sendable {
-    func saveCredential(_ credential: String) throws
-    func loadCredential() throws -> String?
-    func deleteCredential() throws
-    /// Existence check without materializing the credential.
-    /// Default implementation loads; Keychain overrides it with a
-    /// data-free existence query.
-    func hasCredential() -> Bool
-}
-
-public extension DeviceCredentialStore {
-    func hasCredential() -> Bool {
-        (try? loadCredential()) != nil
+    /// Health ingestion endpoint (M10.8 sender).
+    public static func ingestionURL(base: URL) -> URL {
+        base.appendingPathComponent("api/v1/health/measurement-events", isDirectory: false)
     }
 }
 
-/// Thread-safe in-memory credential store for tests/previews.
-public final class InMemoryDeviceCredentialStore: DeviceCredentialStore, @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: String?
-
-    public init(stored: String? = nil) {
-        self.stored = stored
-    }
-
-    public func saveCredential(_ credential: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        stored = credential
-    }
-
-    public func loadCredential() throws -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return stored
-    }
-
-    public func deleteCredential() throws {
-        lock.lock()
-        defer { lock.unlock() }
-        stored = nil
-    }
-
-    public func hasCredential() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return stored != nil
-    }
-}
+// The paired identity (credential + owner scope) store lives in
+// PairedIdentity.swift: one atomic Keychain bundle, never a
+// credential alone (M10.8 Slice B).
 
 /// Injectable transport so pairing is deterministically testable
 /// without a network.
@@ -235,33 +190,42 @@ private struct PairingExchangeRequest: Encodable {
 
 private struct PairingExchangeResponse: Decodable {
     var credential: String
+    /// Required since M10.8: a response without a well-formed scope
+    /// is malformed for this client and enables no upload. (Older
+    /// servers are simply not pairable by M10.8 clients.)
+    var ownerScope: String
 }
 
-/// Native pairing-token exchange client (Slice F):
+/// Native pairing-token exchange client (Slice F, M10.8 Slice B):
 /// `POST /api/v1/health/pairing-tokens/exchange` with
-/// `{pairingToken, deviceSlot}` -> `{credential}`.
+/// `{pairingToken, deviceSlot}` -> `{credential, ownerScope}`.
 ///
 /// Exactly one attempt is ever made per call — a one-time token is
 /// never blindly retried after an ambiguous timeout. The previous
-/// local credential is replaced only after a successful exchange
-/// has been safely stored; failures leave it untouched.
+/// local identity bundle is replaced (atomically, one Keychain
+/// item) only after a successful exchange response has been
+/// validated and safely stored; failures leave it untouched. Both
+/// response fields are required and validated before storage: a
+/// credential without a scope never enables synchronization.
 public final class PairingClient: Sendable {
     private let transport: HTTPTransport
     private let slotStore: DeviceSlotStore
-    private let credentialStore: DeviceCredentialStore
+    private let identityStore: PairedIdentityStore
 
     public init(
         transport: HTTPTransport,
         slotStore: DeviceSlotStore,
-        credentialStore: DeviceCredentialStore
+        identityStore: PairedIdentityStore
     ) {
         self.transport = transport
         self.slotStore = slotStore
-        self.credentialStore = credentialStore
+        self.identityStore = identityStore
     }
 
+    /// True only for a verified bundle (credential + owner scope).
+    /// A legacy credential-only item is unverified for sync.
     public func isPaired() -> Bool {
-        credentialStore.hasCredential()
+        identityStore.hasVerifiedIdentity()
     }
 
     public func exchange(baseURL: URL, pairingToken rawToken: String) async throws {
@@ -299,10 +263,14 @@ public final class PairingClient: Sendable {
         switch response.statusCode {
         case 201:
             guard let decoded = try? JSONDecoder().decode(PairingExchangeResponse.self, from: data),
-                  Self.isWellFormedCredential(decoded.credential)
+                  Self.isWellFormedCredential(decoded.credential),
+                  PairedIdentity.isWellFormedOwnerScope(decoded.ownerScope)
             else { throw PairingError.malformedResponse }
             do {
-                try credentialStore.saveCredential(decoded.credential)
+                try identityStore.saveIdentity(PairedIdentity(
+                    credential: decoded.credential,
+                    ownerScope: decoded.ownerScope
+                ))
             } catch {
                 throw PairingError.credentialStorageFailed
             }
@@ -319,22 +287,8 @@ public final class PairingClient: Sendable {
         }
     }
 
-    /// Server credential format: `hdev_` + 43-char canonical
-    /// RawURLEncoding of 32 random bytes (48 chars total). Mirrors
-    /// the server's canonical re-encode equality check: non-canonical
-    /// trailing bits or alphabet violations are malformed responses.
+    /// Server credential format check (see `PairedIdentity`).
     static func isWellFormedCredential(_ credential: String) -> Bool {
-        guard credential.hasPrefix("hdev_"), credential.count == 48 else { return false }
-        let payload = String(credential.dropFirst(5))
-        guard payload.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return false }
-        var standard = payload.replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        standard += "="
-        guard let data = Data(base64Encoded: standard), data.count == 32 else { return false }
-        let reencoded = data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return reencoded == payload
+        PairedIdentity.isWellFormedCredential(credential)
     }
 }

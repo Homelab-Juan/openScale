@@ -3,16 +3,20 @@ import Foundation
 import Security
 import OkOkCore
 
-/// iOS Keychain-backed device-credential store (M10.7 Slice F).
+/// iOS Keychain-backed paired-identity store (M10.7 credential
+/// store, M10.8 Slice B bundle).
 ///
-/// The long-lived `hdev_` credential is returned by the server
-/// exactly once and is only ever kept here: a generic-password item
-/// with `whenUnlockedThisDeviceOnly` accessibility (the app is
-/// foreground-only, so unlocked-at-use is the right class, and
-/// ThisDeviceOnly keeps the credential out of backups/migration —
-/// a restored install has no credential and must pair again).
-/// No shared access groups. Errors never carry the credential.
-final class KeychainCredentialStore: DeviceCredentialStore, @unchecked Sendable {
+/// One generic-password item (`whenUnlockedThisDeviceOnly`, no
+/// shared access groups) holds the whole identity bundle as
+/// `PairedIdentityCodec` JSON: credential + owner scope together,
+/// so the pair can never become mismatched through partial
+/// updates. Replacement is a single `SecItemUpdate` (or add when
+/// absent) — never delete-then-add — and validation happens in
+/// the codec before any Keychain call, so a failed/interrupted
+/// replacement leaves the prior bundle intact. Legacy M10.7 items
+/// (bare credential string) decode as unverified; they are only
+/// ever replaced by a successful re-pair or deleted when corrupt.
+final class KeychainPairedIdentityStore: PairedIdentityStore, @unchecked Sendable {
 
     enum KeychainFailure: Error {
         case failed
@@ -21,6 +25,9 @@ final class KeychainCredentialStore: DeviceCredentialStore, @unchecked Sendable 
     private let service: String
     private let account: String
 
+    // Same service/account as the M10.7 credential-only item, so an
+    // existing legacy credential is found and classified unverified
+    // (M10.8 Slice B) instead of being silently orphaned.
     init(service: String = "com.juanr.okokscale", account: String = "deviceCredential") {
         self.service = service
         self.account = account
@@ -34,50 +41,50 @@ final class KeychainCredentialStore: DeviceCredentialStore, @unchecked Sendable 
         ]
     }
 
-    func saveCredential(_ credential: String) throws {
-        guard let data = credential.data(using: .utf8) else {
-            throw KeychainFailure.failed
+    /// Atomically replaces the single stored item with the encoded
+    /// bundle. Throws `PairedIdentityStoreError` (never logging
+    /// values) on validation/storage failure, leaving any prior
+    /// identity untouched.
+    func saveIdentity(_ identity: PairedIdentity) throws {
+        let data: Data
+        do {
+            data = try PairedIdentityCodec.encode(identity)
+        } catch let error as PairedIdentityStoreError {
+            throw error
+        } catch {
+            throw PairedIdentityStoreError.storageFailed
         }
-        var attributes = baseQuery
-        attributes[kSecValueData] = data
-        attributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
 
-        var status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        var updateAttributes: [CFString: Any] = baseQuery
+        updateAttributes[kSecValueData] = data
+        updateAttributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+
+        var status = SecItemUpdate(baseQuery as CFDictionary, updateAttributes as CFDictionary)
         if status == errSecItemNotFound {
-            status = SecItemAdd(attributes as CFDictionary, nil)
+            status = SecItemAdd(updateAttributes as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw KeychainFailure.failed }
+        guard status == errSecSuccess else { throw PairedIdentityStoreError.storageFailed }
     }
 
-    func loadCredential() throws -> String? {
+    func loadState() throws -> PairedIdentityLoadState {
         var query = baseQuery
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess,
-              let data = item as? Data,
-              let credential = String(data: data, encoding: .utf8)
-        else { throw KeychainFailure.failed }
-        return credential
+        if status == errSecItemNotFound { return .none }
+        guard status == errSecSuccess, let data = item as? Data else {
+            throw PairedIdentityStoreError.storageFailed
+        }
+        return PairedIdentityCodec.decodeState(data)
     }
 
-    func deleteCredential() throws {
+    func deleteIdentity() throws {
         let status = SecItemDelete(baseQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw KeychainFailure.failed
+            throw PairedIdentityStoreError.storageFailed
         }
-    }
-
-    /// Existence-only query: never materializes the credential.
-    func hasCredential() -> Bool {
-        var query = baseQuery
-        query[kSecReturnAttributes] = true
-        query[kSecMatchLimit] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
     }
 }
 #endif
