@@ -3,6 +3,12 @@ import Combine
 import Foundation
 import OkOkCore
 
+/// Thrown by the finalizer commit closure when the history is
+/// blocked; the user-facing message is already published on the model.
+enum FinalizedCommitError: Error {
+    case historyBlocked
+}
+
 enum DisplayUnit: String, CaseIterable, Codable {
     case kg
     case lb
@@ -79,7 +85,21 @@ final class AppModel: ObservableObject {
 
     private let scanner = BleScanner()
     private let measurementStore: MeasurementHistoryStore
+    /// Lazy: its commit closure captures `self`, which is not fully
+    /// initialized while `init` is still wiring scanner callbacks.
+    private lazy var finalizer: MeasurementFinalizer = MeasurementFinalizer(commit: { [weak self] measurement in
+        guard let self else { throw FinalizedCommitError.historyBlocked }
+        try self.persistFinalized(measurement)
+    })
+    /// Whether the profile in use was ever explicitly configured by
+    /// the user (persisted flag or inferred once at launch from a
+    /// pre-flag valid profile). Drives snapshot `profileConfigStatus`;
+    /// calculation falls back to the fabricated default while false.
+    private var profileIsConfigured = false
+    private var activeSession: UUID?
+    private var activeScanGeneration: Int?
     private static let profileKey = "profile"
+    private static let profileConfiguredKey = "profileConfigured"
     private static let unitKey = "displayUnit"
     private static let blockedHistoryMessage =
         "Saved history is unreadable and was left unchanged. New weigh-ins won't be saved until you recover it above — the original file is preserved."
@@ -87,11 +107,22 @@ final class AppModel: ObservableObject {
         "Your measurement history couldn't be read or written. The previous history file was left unchanged."
 
     init() {
-        if let data = UserDefaults.standard.data(forKey: Self.profileKey),
-           let decoded = try? JSONDecoder().decode(ScaleProfile.self, from: data) {
-            profile = decoded
-        } else {
-            profile = ScaleProfile(age: 30, isMale: true, heightCm: 175)
+        // Historical classification (Slice B): absent key = fabricated
+        // default, valid key = user configured at least once, invalid
+        // key = unknown (values unusable, fabricated default is used
+        // for calculation and never claimed as configured). A valid
+        // pre-flag profile persists the explicit flag once, here.
+        let configuredFlag: Bool? = UserDefaults.standard.object(forKey: Self.profileConfiguredKey) != nil
+            ? UserDefaults.standard.bool(forKey: Self.profileConfiguredKey)
+            : nil
+        let classification = ProfileProvenance.classify(
+            profileData: UserDefaults.standard.data(forKey: Self.profileKey),
+            configuredFlag: configuredFlag
+        )
+        profile = classification.profile ?? ProfileProvenance.fabricatedDefault
+        profileIsConfigured = classification.status == .userConfigured
+        if classification.shouldPersistConfiguredFlag {
+            UserDefaults.standard.set(true, forKey: Self.profileConfiguredKey)
         }
         if let raw = UserDefaults.standard.string(forKey: Self.unitKey),
            let unit = DisplayUnit(rawValue: raw) {
@@ -146,8 +177,8 @@ final class AppModel: ObservableObject {
             logEntries.insert(entry, at: 0)
             if logEntries.count > 60 { logEntries.removeLast(logEntries.count - 60) }
         }
-        scanner.onReading = { [weak self] reading in
-            self?.handle(reading: reading)
+        scanner.onReading = { [weak self] reading, generation in
+            self?.handle(reading: reading, generation: generation)
         }
     }
 
@@ -157,28 +188,89 @@ final class AppModel: ObservableObject {
         if isScanning {
             scanner.stopScan()
             isScanning = false
+            activeSession = nil
+            activeScanGeneration = nil
         } else {
             liveReading = nil
+            // Explicit scan start resets the finalization latch; the
+            // session token + scanner generation reject delayed
+            // callbacks from any previous session.
+            activeSession = finalizer.beginSession()
             scanner.startScan()
             isScanning = scanner.isScanning
+            activeScanGeneration = scanner.scanGeneration
+            if !isScanning {
+                activeSession = nil
+                activeScanGeneration = nil
+            }
         }
     }
 
-    private func handle(reading: OkOkReading) {
+    private func handle(reading: OkOkReading, generation: Int) {
         liveReading = reading
+        guard generation == activeScanGeneration, let session = activeSession else { return }
         guard reading.isFinal else { return }
 
-        // Android semantics: publish once on the settled frame, then stop.
-        // Sanity-filter the value the way openScale's valid-range check does.
-        scanner.stopScan()
-        isScanning = false
+        // Exactly-once finalization (Slice A): the finalizer mints
+        // the UUID once, freezes capture metadata, and commits via
+        // the save-first closure. Only a successful commit stops the
+        // scan; a failed commit keeps scanning so a later final
+        // frame retries the same pending measurement.
+        let outcome = finalizer.finalize(reading: reading, session: session, context: captureContext())
+        if case .finalized = outcome {
+            scanner.stopScan()
+            isScanning = false
+            activeSession = nil
+            activeScanGeneration = nil
+        }
+    }
 
-        guard (5...400).contains(reading.weightKg) else { return }
-        let composition = OkOkComposition.compute(reading: reading, profile: profile)
-        let measurement = OkOkMeasurement(date: Date(), reading: reading, composition: composition)
-        // The live readout above still shows this weigh-in; the insert is
-        // refused (with a visible error) while history integrity is unresolved.
-        mutateMeasurements { $0.insert(measurement, at: 0) }
+    /// Capture inputs frozen at finalization: current profile values,
+    /// configured-vs-fabricated status, explicitly-set display unit
+    /// (U-56; a kg fallback is not an explicit choice), device slot.
+    private func captureContext() -> CaptureContext {
+        CaptureContext(
+            profile: profile,
+            profileConfigStatus: ProfileProvenance.snapshotStatus(isConfigured: profileIsConfigured),
+            unitPreferencesReported: ProfileProvenance.unitPreferencesReported(
+                fromPersistedRawValue: UserDefaults.standard.string(forKey: Self.unitKey)
+            ),
+            deviceSlot: nil
+        )
+    }
+
+    /// Save-first commit for finalized measurements: throws without
+    /// publishing on failure (the finalizer retains the pending
+    /// measurement for a same-UUID retry). Mirrors
+    /// `mutateMeasurements`' blocked/error surfacing.
+    private func persistFinalized(_ measurement: OkOkMeasurement) throws {
+        guard measurementStore.isWritable, historyLoadErrorMessage == nil else {
+            historySaveErrorMessage = Self.blockedHistoryMessage
+            if historyLoadErrorMessage == nil, !measurementStore.isWritable,
+               let blocked = measurementStore.blockedError {
+                historyLoadErrorMessage = Self.userMessage(for: blocked)
+                refreshHistoryDiagnostics()
+            }
+            throw FinalizedCommitError.historyBlocked
+        }
+        var copy = measurements
+        copy.insert(measurement, at: 0)
+        do {
+            try measurementStore.save(copy)
+            measurements = copy
+            historySaveErrorMessage = nil
+            historyMigrationWarningMessage = nil
+        } catch let error as MeasurementHistoryStoreError {
+            historySaveErrorMessage = Self.userMessage(for: error)
+            if !measurementStore.isWritable, let blocked = measurementStore.blockedError {
+                historyLoadErrorMessage = Self.userMessage(for: blocked)
+                refreshHistoryDiagnostics()
+            }
+            throw error
+        } catch {
+            historySaveErrorMessage = Self.genericHistoryErrorMessage
+            throw error
+        }
     }
 
     func deleteMeasurement(_ measurement: OkOkMeasurement) {
@@ -300,6 +392,10 @@ final class AppModel: ObservableObject {
     private func saveProfile() {
         if let data = try? JSONEncoder().encode(profile) {
             UserDefaults.standard.set(data, forKey: Self.profileKey)
+            // Any user edit makes the profile explicitly configured
+            // from now on (Slice B); snapshots stamp it as such.
+            profileIsConfigured = true
+            UserDefaults.standard.set(true, forKey: Self.profileConfiguredKey)
         }
     }
 

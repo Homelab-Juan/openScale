@@ -27,12 +27,17 @@ final class BleScanner: NSObject {
     private var central: CBCentralManager?
 
     var onStateChange: ((_ poweredOn: Bool, _ authorized: Bool) -> Void)?
-    var onReading: ((_ reading: OkOkReading) -> Void)?
+    /// Reading plus the scan generation that delivered it, so the
+    /// owner can discard callbacks from a superseded scan session.
+    var onReading: ((_ reading: OkOkReading, _ generation: Int) -> Void)?
     var onAdvertisement: ((_ entry: AdvertisementLogEntry) -> Void)?
 
     private(set) var poweredOn = false
     private(set) var authorized = false
     private(set) var isScanning = false
+    /// Incremented on every accepted `startScan()`; identifies the
+    /// current intentional scan session to delegate callbacks.
+    private(set) var scanGeneration = 0
 
     override init() {
         super.init()
@@ -41,6 +46,7 @@ final class BleScanner: NSObject {
 
     func startScan() {
         guard let central, central.state == .poweredOn, !central.isScanning else { return }
+        scanGeneration += 1
         central.scanForPeripherals(
             withServices: nil,
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
@@ -98,7 +104,7 @@ extension BleScanner: CBCentralManagerDelegate {
         }
 
         if let reading {
-            onReading?(reading)
+            onReading?(reading, scanGeneration)
         }
     }
 }
