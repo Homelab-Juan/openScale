@@ -500,6 +500,104 @@ final class MeasurementHistoryStoreTests: XCTestCase {
         XCTAssertEqual(try fileBytes(), Data("garbage".utf8))
     }
 
+    // MARK: - Repeated application initialization (fresh store per launch)
+
+    /// Mirrors `AppModel.init`: a fresh store loads, and migrates only
+    /// when the loaded result is legacy.
+    private func simulateAppLaunch() throws -> [OkOkMeasurement] {
+        let store = makeStore()
+        let result = try store.load()
+        if case .legacy = result {
+            _ = try store.migrateIfNeeded()
+        }
+        return result.measurements
+    }
+
+    func testRepeatedInitializationFromLegacyDoesNotDuplicateOrDiscard() throws {
+        try writeFile(legacyFixtureData)
+        var bytesAfterFirstLaunch: Data?
+
+        for launch in 1...3 {
+            XCTAssertEqual(try simulateAppLaunch(), [m1, m2], "launch \(launch)")
+            XCTAssertEqual(try makeStore().load(), .current([m1, m2]), "launch \(launch)")
+            let records = try makeStore().load().measurements
+            XCTAssertEqual(records.count, 2, "launch \(launch) must not duplicate")
+            XCTAssertEqual(Set(records.map(\.id)), [id1, id2])
+            if launch == 1 {
+                bytesAfterFirstLaunch = try fileBytes()
+            } else {
+                XCTAssertEqual(try fileBytes(), bytesAfterFirstLaunch, "launch \(launch) must not rewrite")
+            }
+        }
+        // The one-time legacy backup survived every launch untouched.
+        XCTAssertEqual(try Data(contentsOf: makeStore().legacyBackupURL), legacyFixtureData)
+    }
+
+    func testRepeatedInitializationFromCurrentDoesNotDuplicateOrDiscard() throws {
+        try makeStore().save([m1, m2, m3])
+        let bytes = try fileBytes()
+
+        for launch in 1...3 {
+            let store = makeStore()
+            XCTAssertEqual(try store.load(), .current([m1, m2, m3]), "launch \(launch)")
+            XCTAssertEqual(try store.migrateIfNeeded(), .alreadyCurrent(recordCount: 3), "launch \(launch)")
+            XCTAssertEqual(try simulateAppLaunch(), [m1, m2, m3], "launch \(launch)")
+            XCTAssertEqual(try fileBytes(), bytes, "launch \(launch) must not rewrite")
+        }
+    }
+
+    func testRepeatedInitializationOverCorruptFileNeverEmptiesOrOverwrites() throws {
+        let corrupt = Data("corrupted_bytes".utf8)
+        try writeFile(corrupt)
+
+        for launch in 1...3 {
+            let store = makeStore()
+            XCTAssertThrowsError(try store.load(), "launch \(launch)") { error in
+                guard let storeError = error as? MeasurementHistoryStoreError, case .corrupted = storeError else {
+                    return XCTFail("launch \(launch): expected .corrupted, got \(error)")
+                }
+            }
+            XCTAssertFalse(store.isWritable, "launch \(launch)")
+            XCTAssertThrowsError(try store.migrateIfNeeded(), "launch \(launch)")
+            XCTAssertThrowsError(try store.save([m1]), "launch \(launch)")
+            XCTAssertEqual(try fileBytes(), corrupt, "launch \(launch) must preserve the original bytes")
+        }
+    }
+
+    func testRepeatedInitializationOverUnsupportedVersionLeavesFileUntouched() throws {
+        let json = "{\"schemaVersion\":999,\"measurements\":[\(m1ObjectJSON)]}"
+        try writeFile(Data(json.utf8))
+
+        for launch in 1...3 {
+            let store = makeStore()
+            XCTAssertThrowsError(try store.load(), "launch \(launch)") { error in
+                XCTAssertEqual(error as? MeasurementHistoryStoreError,
+                               .unsupportedVersion(found: 999, supported: 1), "launch \(launch)")
+            }
+            XCTAssertThrowsError(try store.save([m1]), "launch \(launch)")
+            XCTAssertEqual(try fileBytes(), Data(json.utf8), "launch \(launch)")
+        }
+    }
+
+    func testRepeatedInitializationDistinguishesAbsentAndLegacyEmptyHistories() throws {
+        // Absent file: writable empty history, and launches create nothing.
+        for launch in 1...2 {
+            XCTAssertEqual(try simulateAppLaunch(), [], "launch \(launch)")
+            XCTAssertEqual(try makeStore().load(), .notFound, "launch \(launch)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path), "launch \(launch)")
+        }
+
+        // Legacy empty array is a real (empty) history: it migrates to the
+        // versioned envelope and then stays byte-stable.
+        try writeFile(Data("[]".utf8))
+        XCTAssertEqual(try makeStore().load(), .legacy([]))
+        XCTAssertEqual(try simulateAppLaunch(), [])
+        XCTAssertEqual(try makeStore().load(), .current([]))
+        let bytes = try fileBytes()
+        XCTAssertEqual(try simulateAppLaunch(), [])
+        XCTAssertEqual(try fileBytes(), bytes)
+    }
+
     // MARK: - Backup fallback & concurrent writers (one store instance)
 
     func testRestoreFallsBackToValidLegacyBackupWhenRollingBackupCorrupt() throws {
