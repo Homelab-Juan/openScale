@@ -63,7 +63,7 @@ the one verified to build):
 Unit tests (parser + composition math, pure Swift, no hardware):
 
 ```sh
-swift test   # 35 tests: Kotlin test vectors incl. a real BENBO capture,
+swift test   # 42 tests: Kotlin test vectors incl. a real BENBO capture,
              # synthetic V20/V11/VF0 frames, OkOkV2Lib cross-checks, and
              # MeasurementHistoryStore migration/corruption/atomicity tests
 ```
