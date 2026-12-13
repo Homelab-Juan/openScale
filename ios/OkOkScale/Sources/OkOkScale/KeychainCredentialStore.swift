@@ -52,7 +52,7 @@ final class KeychainPairedIdentityStore: PairedIdentityStore, @unchecked Sendabl
         } catch let error as PairedIdentityStoreError {
             throw error
         } catch {
-            throw PairedIdentityStoreError.storageFailed
+            throw PairedIdentityStoreError.storageFailed(status: nil)
         }
 
         var addAttributes: [CFString: Any] = baseQuery
