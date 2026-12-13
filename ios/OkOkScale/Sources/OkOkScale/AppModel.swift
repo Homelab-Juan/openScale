@@ -34,7 +34,11 @@ enum DisplayUnit: String, CaseIterable, Codable {
 /// Persistence is deliberately dependency-free (JSON file + UserDefaults):
 /// GRDB/SwiftData remain options later, but a personal weigh-in log does not
 /// need a database framework — and SwiftData's `@Model` macro is a known
-/// pain point when building with xtool on Linux.
+/// pain point when building with xtool on Linux. Measurement history goes
+/// through `MeasurementHistoryStore` (OkOkCore): a versioned envelope over
+/// the same `measurements.json` path, legacy bare-array migration, atomic
+/// verify-before-commit writes with rolling/legacy backups, and a blocked
+/// (never silently emptied) state when the file is unreadable.
 ///
 /// `ObservableObject`/`@Published` rather than `@Observable`: the `@Observable`
 /// macro from the Darwin SDK has a known version-coupling regression with
@@ -47,9 +51,24 @@ final class AppModel: ObservableObject {
     @Published var displayUnit: DisplayUnit {
         didSet { UserDefaults.standard.set(displayUnit.rawValue, forKey: Self.unitKey) }
     }
-    @Published var measurements: [OkOkMeasurement] {
-        didSet { saveMeasurements() }
-    }
+    /// Saved history. Mutations go through `mutateMeasurements` (save first,
+    /// publish after commit) — deliberately no `didSet` autosave, which used
+    /// to turn a failed load (`[]`) into a file overwrite on first mutation.
+    @Published var measurements: [OkOkMeasurement]
+
+    /// Non-nil while the on-disk history is corrupt, unsupported, or
+    /// unreadable. The primary file is preserved untouched and new weigh-ins
+    /// are not saved until the user restores a backup or starts empty.
+    @Published private(set) var historyLoadErrorMessage: String?
+    /// Last save failure (previous valid file kept). Shown in the history card.
+    @Published private(set) var historySaveErrorMessage: String?
+    /// Non-blocking: legacy history loaded but its one-time migration failed;
+    /// the original file is unchanged and migration retries on next save.
+    @Published private(set) var historyMigrationWarningMessage: String?
+    /// Value-free diagnostics over primary/backup state (counts/bytes only).
+    @Published private(set) var historyDiagnosticsText = ""
+    /// Record count of the backup `restoreHistoryFromBackup()` would use.
+    @Published private(set) var backupRecordCount: Int?
 
     /// Latest parsed frame (preview or final) for the live readout.
     @Published var liveReading: OkOkReading?
@@ -59,8 +78,13 @@ final class AppModel: ObservableObject {
     @Published var logEntries: [AdvertisementLogEntry] = []
 
     private let scanner = BleScanner()
+    private let measurementStore: MeasurementHistoryStore
     private static let profileKey = "profile"
     private static let unitKey = "displayUnit"
+    private static let blockedHistoryMessage =
+        "Saved history is unreadable and was left unchanged. New weigh-ins won't be saved until you recover it above — the original file is preserved."
+    private static let genericHistoryErrorMessage =
+        "Your measurement history couldn't be read or written. The previous history file was left unchanged."
 
     init() {
         if let data = UserDefaults.standard.data(forKey: Self.profileKey),
@@ -75,7 +99,34 @@ final class AppModel: ObservableObject {
         } else {
             displayUnit = .kg
         }
-        measurements = Self.loadMeasurements()
+        let store = MeasurementHistoryStore(fileURL: Self.measurementsFileURL())
+        measurementStore = store
+        var loaded: [OkOkMeasurement] = []
+        var loadError: String?
+        var migrationWarning: String?
+        do {
+            let result = try store.load()
+            loaded = result.measurements
+            if case .legacy = result {
+                do {
+                    _ = try store.migrateIfNeeded()
+                } catch {
+                    migrationWarning =
+                        "Your existing history loaded, but could not be migrated to the current format yet. The original file is unchanged and migration will retry on the next save."
+                }
+            }
+        } catch let error as MeasurementHistoryStoreError {
+            loadError = Self.userMessage(for: error)
+        } catch {
+            loadError = Self.genericHistoryErrorMessage
+        }
+        measurements = loaded
+        historyLoadErrorMessage = loadError
+        historyMigrationWarningMessage = migrationWarning
+        historyDiagnosticsText = store.diagnostics().text
+        if case .valid(let recordCount, _, _) = store.inspectBackup() {
+            backupRecordCount = recordCount
+        }
 
         scanner.onStateChange = { [weak self] poweredOn, authorized in
             self?.bluetoothPoweredOn = poweredOn
@@ -117,11 +168,106 @@ final class AppModel: ObservableObject {
         guard (5...400).contains(reading.weightKg) else { return }
         let composition = OkOkComposition.compute(reading: reading, profile: profile)
         let measurement = OkOkMeasurement(date: Date(), reading: reading, composition: composition)
-        measurements.insert(measurement, at: 0)
+        // The live readout above still shows this weigh-in; the insert is
+        // refused (with a visible error) while history integrity is unresolved.
+        mutateMeasurements { $0.insert(measurement, at: 0) }
     }
 
     func deleteMeasurement(_ measurement: OkOkMeasurement) {
-        measurements.removeAll { $0.id == measurement.id }
+        mutateMeasurements { $0.removeAll { $0.id == measurement.id } }
+    }
+
+    /// Save-first mutation: the store commits (and verifies) the new history
+    /// on disk before `@Published` changes, so in-memory state never diverges
+    /// from the file. While the primary is unreadable this refuses without
+    /// touching the file.
+    private func mutateMeasurements(_ change: (inout [OkOkMeasurement]) -> Void) {
+        guard measurementStore.isWritable, historyLoadErrorMessage == nil else {
+            historySaveErrorMessage = Self.blockedHistoryMessage
+            return
+        }
+        var copy = measurements
+        change(&copy)
+        do {
+            try measurementStore.save(copy)
+            measurements = copy
+            historySaveErrorMessage = nil
+            historyMigrationWarningMessage = nil
+        } catch let error as MeasurementHistoryStoreError {
+            historySaveErrorMessage = Self.userMessage(for: error)
+            if !measurementStore.isWritable, let blocked = measurementStore.blockedError {
+                historyLoadErrorMessage = Self.userMessage(for: blocked)
+                refreshHistoryDiagnostics()
+            }
+        } catch {
+            historySaveErrorMessage = Self.genericHistoryErrorMessage
+        }
+    }
+
+    /// Deliberate recovery (confirmation lives in the view): the damaged
+    /// primary is quarantined byte-for-byte, then the backup's records become
+    /// the history. Refuses over a valid primary.
+    func restoreHistoryFromBackup() {
+        do {
+            measurements = try measurementStore.restoreFromBackup()
+            historyLoadErrorMessage = nil
+            historySaveErrorMessage = nil
+            historyMigrationWarningMessage = nil
+        } catch let error as MeasurementHistoryStoreError {
+            historySaveErrorMessage = Self.userMessage(for: error)
+        } catch {
+            historySaveErrorMessage = Self.genericHistoryErrorMessage
+        }
+        refreshHistoryDiagnostics()
+    }
+
+    /// Deliberate "start empty": quarantines the damaged primary, removes it,
+    /// and re-enables saving. Backups are retained.
+    func discardUnreadableHistory() {
+        do {
+            try measurementStore.quarantineCorruptPrimaryAndRemove()
+            measurements = []
+            historyLoadErrorMessage = nil
+            historySaveErrorMessage = nil
+            historyMigrationWarningMessage = nil
+        } catch let error as MeasurementHistoryStoreError {
+            historySaveErrorMessage = Self.userMessage(for: error)
+        } catch {
+            historySaveErrorMessage = Self.genericHistoryErrorMessage
+        }
+        refreshHistoryDiagnostics()
+    }
+
+    private func refreshHistoryDiagnostics() {
+        historyDiagnosticsText = measurementStore.diagnostics().text
+        switch measurementStore.inspectBackup() {
+        case .valid(let recordCount, _, _):
+            backupRecordCount = recordCount
+        default:
+            backupRecordCount = nil
+        }
+    }
+
+    /// User-facing history errors. Never includes measurement values.
+    private static func userMessage(for error: MeasurementHistoryStoreError) -> String {
+        switch error {
+        case .corrupted:
+            return "Your saved measurement history is unreadable (damaged data) and was left unchanged. New weigh-ins won't be saved until you recover it below — the original file is preserved."
+        case .corruptedBackup:
+            return "The backup history is damaged, so it cannot be restored. Your current file was left unchanged."
+        case .unsupportedVersion(let found, let supported):
+            return "Your saved history uses a newer format (version \(found)); this app supports version \(supported). It was left unchanged — update the app to read it. New weigh-ins won't be saved until you recover below."
+        case .backupMissing:
+            return "No backup history is available to restore from. Your current file was left unchanged."
+        case .refusingRestoreOverValidPrimary:
+            return "Your current history is valid, so it won't be replaced with an older backup."
+        case .refusingDiscardOfValidPrimary:
+            return "Your current history is valid, so it won't be discarded."
+        case .verificationFailed:
+            return "Your history couldn't be verified after writing, so the previous file was kept. Please try again."
+        case .ioFailed:
+            return genericHistoryErrorMessage
+        }
     }
 
     func clearLog() {
@@ -142,25 +288,13 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private static var measurementsURL: URL {
+    /// Pure URL computation (same path as before hardening). The store
+    /// creates the directory lazily on save/migration — merely computing or
+    /// loading the history has no filesystem side effects.
+    private static func measurementsFileURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("OkOkScale", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("measurements.json")
-    }
-
-    private static func loadMeasurements() -> [OkOkMeasurement] {
-        guard let data = try? Data(contentsOf: measurementsURL) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode([OkOkMeasurement].self, from: data)) ?? []
-    }
-
-    private func saveMeasurements() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(measurements) else { return }
-        try? data.write(to: Self.measurementsURL, options: .atomic)
     }
 }
 #endif

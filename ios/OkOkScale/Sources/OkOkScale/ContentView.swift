@@ -5,6 +5,8 @@ import OkOkCore
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @State private var showDebug = false
+    @State private var showRestoreConfirmation = false
+    @State private var showDiscardConfirmation = false
 
     var body: some View {
         NavigationStack {
@@ -13,6 +15,7 @@ struct ContentView: View {
                     statusCard
                     readingCard
                     profileCard
+                    historyErrorCard
                     historyCard
                     debugCard
                 }
@@ -170,12 +173,81 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
+    /// Shown only while the on-disk history is unreadable. The original file
+    /// is preserved untouched; recovery is always an explicit, confirmed
+    /// user choice (restore a backup, or quarantine + start empty).
+    @ViewBuilder
+    private var historyErrorCard: some View {
+        if let message = model.historyLoadErrorMessage {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Saved history needs attention", systemImage: "exclamationmark.triangle.fill")
+                    .font(.headline)
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.subheadline)
+                Text(model.historyDiagnosticsText)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if let backupCount = model.backupRecordCount {
+                    Button("Restore \(backupCount) weigh-in\(backupCount == 1 ? "" : "s") from backup") {
+                        showRestoreConfirmation = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button(role: .destructive) {
+                    showDiscardConfirmation = true
+                } label: {
+                    Label("Start empty (keep damaged file as quarantine)", systemImage: "trash")
+                }
+                ShareLink(item: model.historyDiagnosticsText) {
+                    Label("Share diagnostics", systemImage: "square.and.arrow.up")
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .confirmationDialog(
+                "Restore from backup?",
+                isPresented: $showRestoreConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Restore backup") { model.restoreHistoryFromBackup() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your backup becomes your history. The damaged file is kept unchanged as a quarantine copy, and nothing is overwritten silently.")
+            }
+            .confirmationDialog(
+                "Start empty?",
+                isPresented: $showDiscardConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Start empty", role: .destructive) { model.discardUnreadableHistory() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The damaged file is kept unchanged as a quarantine copy and removed from use. Your history then starts empty; backups are retained.")
+            }
+        }
+    }
+
     @ViewBuilder
     private var historyCard: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("History").font(.headline)
+            if let saveError = model.historySaveErrorMessage {
+                Text(saveError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            if let migrationWarning = model.historyMigrationWarningMessage {
+                Text(migrationWarning)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             if model.measurements.isEmpty {
-                Text("No saved measurements yet. Settled weigh-ins appear here automatically.")
+                Text(model.historyLoadErrorMessage != nil
+                    ? "History is unavailable until it is recovered above."
+                    : "No saved measurements yet. Settled weigh-ins appear here automatically.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {

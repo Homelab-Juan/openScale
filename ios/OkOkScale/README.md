@@ -63,8 +63,9 @@ the one verified to build):
 Unit tests (parser + composition math, pure Swift, no hardware):
 
 ```sh
-swift test   # 14 tests: Kotlin test vectors incl. a real BENBO capture,
-             # synthetic V20/V11/VF0 frames, OkOkV2Lib cross-checks
+swift test   # 35 tests: Kotlin test vectors incl. a real BENBO capture,
+             # synthetic V20/V11/VF0 frames, OkOkV2Lib cross-checks, and
+             # MeasurementHistoryStore migration/corruption/atomicity tests
 ```
 
 App sources are wrapped in `#if canImport(SwiftUI)` so the package also
@@ -107,5 +108,5 @@ from openScale's upstream `fastlane/.../icon.png` (same GPL project).
 ## Known limitations / TODO
 
 - Foreground scanning only (fine for "open app, step on scale").
-- Measurements persist as JSON in Application Support; no charts yet.
+- Measurements persist as a versioned JSON envelope (`{"schemaVersion":1,"measurements":[…]}`) in Application Support via `MeasurementHistoryStore` (OkOkCore): legacy bare-array files migrate atomically with a preserved backup, writes are verify-before-commit with a rolling backup, and a corrupt/unsupported history file is left untouched and surfaced for deliberate recovery (restore from backup, or quarantine + start empty) instead of silently becoming an empty history. No charts yet.
 - GPLv3, same as openScale (this code is derived from it).
