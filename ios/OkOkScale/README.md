@@ -97,7 +97,7 @@ and the resulting IPA expires after 7 days like any free-team sideload.
    hex of `0x..C0`-style frames — that's the capture needed to teach the
    parser a new variant.
 
-Set age/sex/height in the Profile card before weighing in if your scale
+Set age/sex/height in the Profile card (Settings tab) before weighing in if your scale
 broadcasts impedance (V20/C0) and you want body-fat/water/muscle estimates;
 without a profile the app still shows weight (+ impedance).
 
@@ -119,7 +119,7 @@ source unit, millisecond UTC/local/timezone/offset timestamps). A
 pure builder turns each capture into the contract payload
 Recuerdos expects (11 presence-explicit values with provenance
 stamps); legacy history records carry no capture and stay
-`unknown_legacy` forever. The Recuerdos card lets you save the
+`unknown_legacy` forever. The Recuerdos card (Settings tab) lets you save the
 server URL and pair by pasting a one-time token from Recuerdos
 Settings — the paired identity bundle (device credential + stable
 opaque owner scope) is stored as one atomic item in iOS Keychain

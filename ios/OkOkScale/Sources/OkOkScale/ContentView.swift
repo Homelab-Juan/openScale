@@ -16,26 +16,43 @@ struct ContentView: View {
     @State private var pairingToken = ""
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 16) {
-                    statusCard
-                    readingCard
-                    profileCard
-                    recuerdosCard
-                    historyErrorCard
-                    historyCard
-                    debugCard
+        TabView {
+            NavigationStack {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        statusCard
+                        readingCard
+                        historyErrorCard
+                        historyCard
+                    }
+                    .padding()
                 }
-                .padding()
+                .navigationTitle("OKOK Scale")
             }
-            .navigationTitle("OKOK Scale")
-            .onChange(of: scenePhase) { _, phase in
-                // Foreground is a delivery trigger (M10.8 Slice G);
-                // the HTTP result stays authoritative.
-                if phase == .active {
-                    model.appDidEnterForeground()
+            .tabItem {
+                Label("Scale", systemImage: "scalemass")
+            }
+
+            NavigationStack {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        profileCard
+                        recuerdosCard
+                        debugCard
+                    }
+                    .padding()
                 }
+                .navigationTitle("Settings")
+            }
+            .tabItem {
+                Label("Settings", systemImage: "gearshape")
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Foreground is a delivery trigger (M10.8 Slice G);
+            // the HTTP result stays authoritative.
+            if phase == .active {
+                model.appDidEnterForeground()
             }
         }
     }
