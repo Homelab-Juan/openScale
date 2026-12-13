@@ -157,14 +157,18 @@ public enum PairingError: Error, Equatable, Sendable {
     /// untouched — but the server exchange already revoked the
     /// prior credential atomically, so the app layer deliberately
     /// removes that now-dead local copy (see AppModel.pair).
-    case credentialStorageFailed
+    /// `status` is the platform storage status (Keychain OSStatus)
+    /// or -1 when the store reported none — surfaced in the user
+    /// message so a repeat failure is diagnosable from one field
+    /// report (e.g. -34018 missing entitlement, -25299 duplicate).
+    case credentialStorageFailed(status: Int32)
 
     /// Whether the pasted pairing token should be discarded by the
     /// UI: kept only when the server definitively did not consume
     /// it (rejections, validation failures before any request).
     public var shouldDiscardPairingToken: Bool {
         switch self {
-        case .ambiguousOutcome, .malformedResponse, .credentialStorageFailed:
+        case .ambiguousOutcome, .malformedResponse, .credentialStorageFailed(_):
             return true
         case .emptyPairingToken, .invalidServerURL, .invalidDeviceSlot, .rejected:
             return false
@@ -193,8 +197,8 @@ public enum PairingError: Error, Equatable, Sendable {
             return "Pairing couldn't be confirmed — the token may already have been used. Generate a fresh token in Recuerdos Settings and try again; don't reuse the old one."
         case .malformedResponse:
             return "Recuerdos responded unexpectedly during pairing. Generate a fresh token and try again."
-        case .credentialStorageFailed:
-            return "Pairing succeeded on the server but the credential couldn't be saved securely on this device. Generate a fresh token and pair again."
+        case .credentialStorageFailed(let status):
+            return "Pairing succeeded on the server but the credential couldn't be saved securely on this device (keychain status \(status)). Generate a fresh token and pair again."
         }
     }
 }
@@ -292,8 +296,16 @@ public final class PairingClient: Sendable {
                     credential: decoded.credential,
                     ownerScope: decoded.ownerScope
                 ))
+            } catch let storeError as PairedIdentityStoreError {
+                let status: Int32
+                if case .storageFailed(let storeStatus) = storeError {
+                    status = storeStatus ?? -1
+                } else {
+                    status = -1
+                }
+                throw PairingError.credentialStorageFailed(status: status)
             } catch {
-                throw PairingError.credentialStorageFailed
+                throw PairingError.credentialStorageFailed(status: -1)
             }
         case 400:
             throw PairingError.rejected(.badRequest)

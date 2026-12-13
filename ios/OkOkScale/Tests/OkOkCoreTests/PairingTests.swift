@@ -384,7 +384,7 @@ final class PairingTests: XCTestCase {
             try await client.exchange(baseURL: baseURL, pairingToken: token)
             XCTFail("must throw")
         } catch let error as PairingError {
-            XCTAssertEqual(error, .credentialStorageFailed)
+            XCTAssertEqual(error, .credentialStorageFailed(status: -1))
             XCTAssertTrue(error.shouldDiscardPairingToken)
             XCTAssertRedacted(error)
         } catch {

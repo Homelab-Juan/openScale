@@ -55,15 +55,26 @@ final class KeychainPairedIdentityStore: PairedIdentityStore, @unchecked Sendabl
             throw PairedIdentityStoreError.storageFailed
         }
 
-        var updateAttributes: [CFString: Any] = baseQuery
-        updateAttributes[kSecValueData] = data
-        updateAttributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        var addAttributes: [CFString: Any] = baseQuery
+        addAttributes[kSecValueData] = data
+        addAttributes[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
 
-        var status = SecItemUpdate(baseQuery as CFDictionary, updateAttributes as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(updateAttributes as CFDictionary, nil)
+        // Add-first: SecItemUpdate with search attributes (class/
+        // service/account) in the UPDATE dictionary can fail with
+        // errSecParam before the not-found check on some iOS
+        // versions, which stranded fresh installs (exchange 201,
+        // save always threw). Add first; only a duplicate falls
+        // back to updating the value alone, which also keeps the
+        // replacement atomic (no delete-then-add window).
+        var status = SecItemAdd(addAttributes as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            status = SecItemUpdate(
+                baseQuery as CFDictionary,
+                [kSecValueData: data] as CFDictionary)
         }
-        guard status == errSecSuccess else { throw PairedIdentityStoreError.storageFailed }
+        guard status == errSecSuccess else {
+            throw PairedIdentityStoreError.storageFailed(status: status)
+        }
     }
 
     func loadState() throws -> PairedIdentityLoadState {
@@ -75,7 +86,7 @@ final class KeychainPairedIdentityStore: PairedIdentityStore, @unchecked Sendabl
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         if status == errSecItemNotFound { return .none }
         guard status == errSecSuccess, let data = item as? Data else {
-            throw PairedIdentityStoreError.storageFailed
+            throw PairedIdentityStoreError.storageFailed(status: status)
         }
         return PairedIdentityCodec.decodeState(data)
     }
@@ -83,7 +94,7 @@ final class KeychainPairedIdentityStore: PairedIdentityStore, @unchecked Sendabl
     func deleteIdentity() throws {
         let status = SecItemDelete(baseQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw PairedIdentityStoreError.storageFailed
+            throw PairedIdentityStoreError.storageFailed(status: status)
         }
     }
 }

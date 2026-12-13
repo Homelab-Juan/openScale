@@ -906,7 +906,7 @@ final class AppModel: ObservableObject {
             Task { @MainActor [weak self] in await self?.synchronize() }
             return .tokenDiscarded
         } catch let error as PairingError {
-            if error == .credentialStorageFailed {
+            if case .credentialStorageFailed = error {
                 // The server exchange already revoked the previous
                 // credential atomically; the locally stored copy is
                 // dead. Remove it so Paired state stays truthful.

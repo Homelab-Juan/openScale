@@ -138,8 +138,10 @@ public struct PairedIdentityApplication: Equatable, Sendable {
 public enum PairedIdentityStoreError: Error, Equatable, Sendable {
     /// Identity failed format validation; stored state untouched.
     case invalidIdentity
-    /// Underlying storage failed; stored state untouched.
-    case storageFailed
+    /// Underlying storage failed; stored state untouched. `status`
+    /// carries the platform status (e.g. Keychain OSStatus) when the
+    /// store has one — diagnostics only, never identity material.
+    case storageFailed(status: Int32?)
 }
 
 /// Storage for the paired identity bundle. Implementations must
@@ -246,11 +248,11 @@ public final class InMemoryPairedIdentityStore: PairedIdentityStore, @unchecked 
         guard identity.isWellFormed else { throw PairedIdentityStoreError.invalidIdentity }
         let data = try PairedIdentityCodec.encode(identity)
         guard let text = String(data: data, encoding: .utf8) else {
-            throw PairedIdentityStoreError.storageFailed
+            throw PairedIdentityStoreError.storageFailed(status: nil)
         }
         lock.lock()
         defer { lock.unlock() }
-        if simulatedSaveFailure { throw PairedIdentityStoreError.storageFailed }
+        if simulatedSaveFailure { throw PairedIdentityStoreError.storageFailed(status: nil) }
         raw = text
     }
 
