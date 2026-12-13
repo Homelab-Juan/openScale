@@ -113,6 +113,14 @@ final class AppModel: ObservableObject {
                 } catch {
                     migrationWarning =
                         "Your existing history loaded, but could not be migrated to the current format yet. The original file is unchanged and migration will retry on the next save."
+                    // If migrateIfNeeded's re-read found the primary
+                    // unreadable (it changed on disk after load()), the
+                    // store is blocked: surface that as the load error
+                    // too, so the recovery card shows instead of only the
+                    // non-blocking migration warning.
+                    if !store.isWritable, let blocked = store.blockedError {
+                        loadError = Self.userMessage(for: blocked)
+                    }
                 }
             }
         } catch let error as MeasurementHistoryStoreError {
@@ -184,6 +192,13 @@ final class AppModel: ObservableObject {
     private func mutateMeasurements(_ change: (inout [OkOkMeasurement]) -> Void) {
         guard measurementStore.isWritable, historyLoadErrorMessage == nil else {
             historySaveErrorMessage = Self.blockedHistoryMessage
+            // Keep the recovery card in sync if the store became blocked
+            // without a load error having been published (see init).
+            if historyLoadErrorMessage == nil, !measurementStore.isWritable,
+               let blocked = measurementStore.blockedError {
+                historyLoadErrorMessage = Self.userMessage(for: blocked)
+                refreshHistoryDiagnostics()
+            }
             return
         }
         var copy = measurements
