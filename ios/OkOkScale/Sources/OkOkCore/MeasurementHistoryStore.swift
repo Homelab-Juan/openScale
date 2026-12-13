@@ -153,8 +153,13 @@ public struct MeasurementHistoryDiagnostics: Equatable, Sendable {
 ///   primary, made before any deliberate recovery removes/replaces it
 /// - `*.tmp-<UUID>` — in-flight temporaries (same directory/filesystem)
 ///
-/// Pure Foundation: testable on Linux without SwiftUI/CoreBluetooth. Intended
-/// for single-writer use (`AppModel` is `@MainActor`).
+/// Pure Foundation: testable on Linux without SwiftUI/CoreBluetooth. Every
+/// public operation on one instance is serialized with a recursive lock, so
+/// concurrent callers on that instance cannot interleave the
+/// read-check-commit sequence or sweep each other's temporaries. The app
+/// shares a single instance (`AppModel` is `@MainActor`); callers must do
+/// the same for a given file — the lock does not coordinate separate
+/// instances pointing at the same path.
 public final class MeasurementHistoryStore {
     public let fileURL: URL
     /// Rolling backup (`<primary>.bak` unless overridden at init).
@@ -164,10 +169,28 @@ public final class MeasurementHistoryStore {
 
     private let writeTemporary: (Data, URL) throws -> Void
 
+    /// Serializes public operations on this instance (see type doc).
+    /// Recursive so internal helpers and the `blockedError` accessor may
+    /// re-enter while an operation is in flight on the same thread.
+    private let lock = NSRecursiveLock()
+
+    private var _blockedError: MeasurementHistoryStoreError?
+
     /// The corruption/unsupported error that currently blocks saves, if any.
     /// Set when a load/save/migration encounters an unreadable primary;
     /// cleared by the next successful load/save/restore/discard.
-    public private(set) var blockedError: MeasurementHistoryStoreError?
+    public private(set) var blockedError: MeasurementHistoryStoreError? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _blockedError
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _blockedError = newValue
+        }
+    }
 
     /// `false` while a corrupt/unsupported/unreadable primary is unresolved.
     /// `save` re-validates the primary on every call regardless of this flag.
@@ -287,6 +310,8 @@ public final class MeasurementHistoryStore {
     ///   (file left byte-for-byte unchanged), `.ioFailed(.readPrimary)` for
     ///   I/O errors such as an unreadable/locked file.
     public func load() throws -> MeasurementHistoryLoadResult {
+        lock.lock()
+        defer { lock.unlock() }
         switch try readPrimary() {
         case .absent:
             blockedError = nil
@@ -326,6 +351,8 @@ public final class MeasurementHistoryStore {
     /// legacy backup retained, so migration retries cleanly next launch.
     @discardableResult
     public func migrateIfNeeded() throws -> MeasurementHistoryMigrationOutcome {
+        lock.lock()
+        defer { lock.unlock() }
         switch try readPrimary() {
         case .absent:
             blockedError = nil
@@ -364,6 +391,8 @@ public final class MeasurementHistoryStore {
     /// On success the new file has been verified on disk; on failure the
     /// previous valid file is byte-for-byte intact.
     public func save(_ records: [OkOkMeasurement]) throws {
+        lock.lock()
+        defer { lock.unlock() }
         let previousBytes: Data?
         switch try readPrimary() {
         case .absent:
@@ -392,9 +421,12 @@ public final class MeasurementHistoryStore {
 
     // MARK: - Backup inspection, restore, discard
 
-    /// Classifies the backup candidate (rolling backup if present, else the
-    /// legacy backup) without mutating anything.
+    /// Classifies the backup candidate (first valid of rolling backup, then
+    /// legacy backup; if neither is valid, the first one present, so the
+    /// failure reason is still reported) without mutating anything.
     public func inspectBackup() -> MeasurementHistoryBackupInspection {
+        lock.lock()
+        defer { lock.unlock() }
         guard let url = backupCandidateURL() else { return .absent }
         let data: Data
         do {
@@ -423,6 +455,8 @@ public final class MeasurementHistoryStore {
     /// backup over a newer valid file; no timestamp comparisons).
     @discardableResult
     public func restoreFromBackup() throws -> [OkOkMeasurement] {
+        lock.lock()
+        defer { lock.unlock() }
         let primary: PrimaryRead
         do {
             primary = try readPrimary()
@@ -487,6 +521,8 @@ public final class MeasurementHistoryStore {
     /// corrupt/unsupported primary, then removes it (next load is `.notFound`,
     /// writable). Refuses over a valid primary. Backups are retained.
     public func quarantineCorruptPrimaryAndRemove() throws {
+        lock.lock()
+        defer { lock.unlock() }
         let primary: PrimaryRead
         do {
             primary = try readPrimary()
@@ -518,7 +554,9 @@ public final class MeasurementHistoryStore {
 
     /// Value-free summary of primary/backup state for UI and diagnostics.
     public func diagnostics() -> MeasurementHistoryDiagnostics {
-        MeasurementHistoryDiagnostics(
+        lock.lock()
+        defer { lock.unlock() }
+        return MeasurementHistoryDiagnostics(
             primary: describe(fileURL),
             rollingBackup: describe(backupURL),
             legacyBackup: describe(legacyBackupURL),
@@ -663,10 +701,26 @@ public final class MeasurementHistoryStore {
         return .present(data, Self.classify(data))
     }
 
+    /// The backup `restoreFromBackup()` would use: the first *valid* file
+    /// among rolling backup, then legacy backup (a corrupt rolling backup
+    /// must not mask a valid legacy one). If neither is valid, the first
+    /// present file, so callers still report its corruption/unsupported
+    /// version instead of a misleading "missing".
     private func backupCandidateURL() -> URL? {
-        if FileManager.default.fileExists(atPath: backupURL.path) { return backupURL }
-        if FileManager.default.fileExists(atPath: legacyBackupURL.path) { return legacyBackupURL }
-        return nil
+        var firstPresent: URL?
+        for url in [backupURL, legacyBackupURL] {
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            if firstPresent == nil { firstPresent = url }
+            if let data = try? Data(contentsOf: url) {
+                switch Self.classify(data) {
+                case .legacy, .current:
+                    return url
+                case .corrupted, .unsupported:
+                    continue
+                }
+            }
+        }
+        return firstPresent
     }
 
     private func nextQuarantineURL() -> URL {

@@ -500,6 +500,59 @@ final class MeasurementHistoryStoreTests: XCTestCase {
         XCTAssertEqual(try fileBytes(), Data("garbage".utf8))
     }
 
+    // MARK: - Backup fallback & concurrent writers (one store instance)
+
+    func testRestoreFallsBackToValidLegacyBackupWhenRollingBackupCorrupt() throws {
+        try writeFile(legacyFixtureData)
+        let store = makeStore()
+        _ = try store.migrateIfNeeded() // legacy + rolling backups hold the legacy bytes
+        // Damage both the rolling backup and the primary; the one-time
+        // legacy backup remains valid and must not be masked by the
+        // corrupt rolling backup.
+        try Data("rolling garbage".utf8).write(to: store.backupURL)
+        try writeFile(Data("primary garbage".utf8))
+
+        let corruptStore = makeStore()
+        XCTAssertThrowsError(try corruptStore.load())
+        guard case .valid(let count, _, let isLegacy) = corruptStore.inspectBackup(),
+              count == 2, isLegacy
+        else { return XCTFail("expected valid legacy backup fallback, got \(corruptStore.inspectBackup())") }
+
+        let restored = try corruptStore.restoreFromBackup()
+
+        XCTAssertEqual(restored, [m1, m2])
+        XCTAssertEqual(try makeStore().load(), .current([m1, m2]))
+        let quarantineURL = URL(fileURLWithPath: fileURL.path + ".quarantine")
+        XCTAssertEqual(try Data(contentsOf: quarantineURL), Data("primary garbage".utf8))
+    }
+
+    func testConcurrentSavesOnOneStoreDoNotCorruptHistory() throws {
+        nonisolated(unsafe) let store = makeStore()
+        try store.save([m1])
+        let candidates = (0..<20).map { index in
+            OkOkMeasurement(
+                id: UUID(), date: d1,
+                reading: OkOkReading(variant: .c0, companyID: 0x4AC0, weightKg: 70 + Float(index), impedanceOhm: 450, isFinal: true),
+                composition: nil)
+        }
+        let collector = ErrorCollector()
+
+        DispatchQueue.concurrentPerform(iterations: candidates.count) { index in
+            do {
+                try store.save([candidates[index]])
+            } catch {
+                collector.add(error)
+            }
+        }
+
+        XCTAssertTrue(collector.errors.isEmpty, "concurrent saves failed: \(collector.errors)")
+        let final = try makeStore().load()
+        guard case .current(let records) = final, records.count == 1,
+              let only = records.first, candidates.contains(only)
+        else { return XCTFail("final history must be exactly one submitted history, got \(final)") }
+        XCTAssertTrue(store.isWritable)
+    }
+
     // MARK: - Diagnostics hygiene & temp sweep
 
     func testDiagnosticsContainNoMeasurementValues() throws {
@@ -526,5 +579,23 @@ final class MeasurementHistoryStoreTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: staleURL.path))
         XCTAssertEqual(try Data(contentsOf: keepURL), Data("keep".utf8))
         XCTAssertEqual(try makeStore().load(), .current([m1, m2]))
+    }
+}
+
+/// Thread-safe error sink for the concurrent-save test.
+private final class ErrorCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Error] = []
+
+    var errors: [Error] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func add(_ error: Error) {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.append(error)
     }
 }
