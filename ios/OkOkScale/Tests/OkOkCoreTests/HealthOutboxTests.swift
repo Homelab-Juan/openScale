@@ -15,6 +15,7 @@ final class HealthOutboxTests: XCTestCase {
     private let event3 = "00000000-0000-4000-8000-0000000000C3"
     private let payload1 = "{\"contractVersion\":\"1.0\",\"eventId\":\"00000000-0000-4000-8000-0000000000A1\",\"values\":[]}"
     private let payload2 = "{\"contractVersion\":\"1.0\",\"eventId\":\"00000000-0000-4000-8000-0000000000B2\",\"values\":[]}"
+    private let payload3 = "{\"contractVersion\":\"1.0\",\"eventId\":\"00000000-0000-4000-8000-0000000000C3\",\"values\":[]}"
 
     private func tempDir() throws -> URL {
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -185,7 +186,7 @@ final class HealthOutboxTests: XCTestCase {
         // Re-pair to a DIFFERENT owner: A's queue parks (mismatch),
         // B's new capture queues normally beside it.
         try outbox.applyVerifiedIdentity(ownerScope: scopeB, atMs: 5000, clearAuthenticationPause: true)
-        _ = try outbox.enqueue(eventId: event3, ownerScope: scopeB, payloadJSON: payload1, createdAtMs: 6000)
+        _ = try outbox.enqueue(eventId: event3, ownerScope: scopeB, payloadJSON: payload3, createdAtMs: 6000)
         let snapshot = try outbox.load()
         XCTAssertFalse(snapshot.authenticationPaused)
         XCTAssertEqual(snapshot.entry(eventId: event1)?.state, .parked)
@@ -298,14 +299,129 @@ final class HealthOutboxTests: XCTestCase {
         XCTAssertTrue(text.contains(scopeA), "owner scope is the entry binding key")
     }
 
+    // MARK: - Recovery (review H1) and structural invariants (M1)
+
+    func testRestoreFromBackupRecoversPreviousQueueAndQuarantinesCorruptPrimary() throws {
+        let dir = try tempDir()
+        let file = dir.appendingPathComponent("health-outbox.json")
+        let outbox = HealthOutboxStore(fileURL: file)
+        _ = try outbox.enqueue(eventId: event1, ownerScope: scopeA, payloadJSON: payload1, createdAtMs: 1000)
+        _ = try outbox.enqueue(eventId: event2, ownerScope: scopeA, payloadJSON: payload2, createdAtMs: 1001)
+        // Rolling backup now holds the 1-entry primary.
+        guard case .valid(let queued, _) = outbox.inspectBackup() else { return XCTFail("backup must be valid") }
+        XCTAssertEqual(queued, 1)
+
+        let garbage = Data("{\"schemaVersion\":1,\"entries\":[truncated".utf8)
+        try garbage.write(to: file)
+        XCTAssertThrowsError(try outbox.load())
+        let restored = try outbox.restoreFromBackup()
+        XCTAssertEqual(restored.entries.map(\.eventId), [event1], "backup queue recovered")
+        XCTAssertEqual(try outbox.load().entries.count, 1)
+        // Corrupt primary quarantined byte-for-byte; backup intact.
+        let quarantine = try Data(contentsOf: dir.appendingPathComponent("health-outbox.json.quarantine"))
+        XCTAssertEqual(quarantine, garbage)
+        guard case .valid = outbox.inspectBackup() else { return XCTFail("backup must survive restore") }
+        // And the recovered queue accepts new work.
+        XCTAssertEqual(try outbox.enqueue(eventId: event2, ownerScope: scopeA, payloadJSON: payload2, createdAtMs: 2000), .enqueued)
+    }
+
+    func testRestoreAndDiscardRefuseOverValidPrimary() throws {
+        let dir = try tempDir()
+        let outbox = store(in: dir)
+        _ = try outbox.enqueue(eventId: event1, ownerScope: scopeA, payloadJSON: payload1, createdAtMs: 1000)
+        XCTAssertThrowsError(try outbox.restoreFromBackup()) { error in
+            guard case HealthOutboxStoreError.refusingRestoreOverValidPrimary = error else { return XCTFail("wrong error \(error)") }
+        }
+        XCTAssertThrowsError(try outbox.quarantineCorruptPrimaryAndRemove()) { error in
+            guard case HealthOutboxStoreError.refusingDiscardOfValidPrimary = error else { return XCTFail("wrong error \(error)") }
+        }
+        XCTAssertEqual(try outbox.load().entries.count, 1, "valid queue untouched by refused recovery")
+    }
+
+    func testRestoreWithoutBackupThrowsBackupMissing() throws {
+        let dir = try tempDir()
+        let file = dir.appendingPathComponent("health-outbox.json")
+        try Data("garbage".utf8).write(to: file)
+        let outbox = HealthOutboxStore(fileURL: file)
+        XCTAssertThrowsError(try outbox.restoreFromBackup()) { error in
+            guard case HealthOutboxStoreError.backupMissing = error else { return XCTFail("wrong error \(error)") }
+        }
+    }
+
+    func testQuarantineAndRemoveUnblocksQueue() throws {
+        let dir = try tempDir()
+        let file = dir.appendingPathComponent("health-outbox.json")
+        let garbage = Data("garbage".utf8)
+        try garbage.write(to: file)
+        let outbox = HealthOutboxStore(fileURL: file)
+        try outbox.quarantineCorruptPrimaryAndRemove()
+        XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("health-outbox.json.quarantine")), garbage)
+        XCTAssertTrue(try outbox.load().entries.isEmpty, "next load is a writable empty queue")
+        XCTAssertEqual(try outbox.enqueue(eventId: event1, ownerScope: scopeA, payloadJSON: payload1, createdAtMs: 1000), .enqueued)
+    }
+
+    private func writeEnvelope(_ envelope: HealthOutboxEnvelope, to dir: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(envelope).write(to: dir.appendingPathComponent("health-outbox.json"))
+    }
+
+    private func entry(eventId: String, payload: String, fingerprint: String?) -> HealthOutboxEntry {
+        HealthOutboxEntry(
+            eventId: eventId, ownerScope: scopeA, payloadJSON: payload,
+            payloadFingerprint: fingerprint, sequence: 1, createdAtMs: 1000,
+            retryCount: 0, nextAttemptAtMs: 1000, state: .pending)
+    }
+
+    func testTamperedPayloadFingerprintMismatchIsCorrupt() throws {
+        let dir = try tempDir()
+        // Valid JSON payload, fingerprint of the ORIGINAL bytes.
+        let tampered = payload1.replacingOccurrences(of: "\"1.0\"", with: "\"9.9\"")
+        let envelope = HealthOutboxEnvelope(
+            nextSequence: 2,
+            entries: [entry(eventId: event1, payload: tampered, fingerprint: SHA256.hexDigest(of: payload1))])
+        try writeEnvelope(envelope, to: dir)
+        XCTAssertThrowsError(try store(in: dir).load()) { error in
+            guard case HealthOutboxStoreError.corrupted = error else { return XCTFail("expected corrupted, got \(error)") }
+        }
+    }
+
+    func testDuplicateEventIdsAndStaleSequenceAreCorrupt() throws {
+        let dir = try tempDir()
+        let good = entry(eventId: event1, payload: payload1, fingerprint: SHA256.hexDigest(of: payload1))
+        var dupe = good
+        dupe.sequence = 2
+        try writeEnvelope(HealthOutboxEnvelope(nextSequence: 3, entries: [good, dupe]), to: dir)
+        XCTAssertThrowsError(try store(in: dir).load())
+
+        // nextSequence behind an issued sequence.
+        try writeEnvelope(HealthOutboxEnvelope(nextSequence: 1, entries: [good]), to: dir)
+        XCTAssertThrowsError(try store(in: dir).load())
+
+        // Payload-internal eventId differs from entry eventId
+        // (fingerprint correct for the foreign payload).
+        try writeEnvelope(HealthOutboxEnvelope(
+            nextSequence: 2,
+            entries: [entry(eventId: event1, payload: payload2, fingerprint: SHA256.hexDigest(of: payload2))]), to: dir)
+        XCTAssertThrowsError(try store(in: dir).load())
+    }
+
+    func testEnqueueDifferentScopeSamePayloadIsCollision() throws {
+        let dir = try tempDir()
+        let outbox = store(in: dir)
+        _ = try outbox.enqueue(eventId: event1, ownerScope: scopeA, payloadJSON: payload1, createdAtMs: 1000)
+        XCTAssertEqual(try outbox.enqueue(eventId: event1, ownerScope: scopeB, payloadJSON: payload1, createdAtMs: 2000), .collision)
+        XCTAssertEqual(try outbox.load().entries.first?.ownerScope, scopeA)
+    }
+
     func testConcurrentEnqueuesAreSerialized() throws {
         let dir = try tempDir()
         let outbox = store(in: dir)
         let ids = (0..<16).map { String(format: "00000000-0000-4000-8000-%012d", $0) }
         let scope = scopeA
-        let payload = payload1
         let store = outbox
         DispatchQueue.concurrentPerform(iterations: ids.count) { i in
+            let payload = "{\"eventId\":\"" + ids[i] + "\"}"
             _ = try? store.enqueue(eventId: ids[i], ownerScope: scope, payloadJSON: payload, createdAtMs: Int64(i))
         }
         let snapshot = try outbox.load()

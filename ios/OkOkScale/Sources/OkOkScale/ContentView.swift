@@ -9,6 +9,8 @@ struct ContentView: View {
     @State private var showRestoreConfirmation = false
     @State private var showDiscardConfirmation = false
     @State private var discardUploadCandidate: OkOkMeasurement?
+    @State private var showOutboxRestoreConfirmation = false
+    @State private var showOutboxDiscardConfirmation = false
     /// Transient: never persisted, cleared after pairing attempts
     /// whose token may have been consumed.
     @State private var pairingToken = ""
@@ -295,6 +297,24 @@ struct ContentView: View {
             if let message = model.syncMessage {
                 Text(message).font(.caption).foregroundStyle(.orange)
             }
+            if model.outboxNeedsAttention {
+                Text(model.outboxDiagnosticsText)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                if let backupCount = model.outboxBackupQueuedCount {
+                    Button("Restore sync queue from backup (\(backupCount) queued)") {
+                        showOutboxRestoreConfirmation = true
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button(role: .destructive) {
+                    showOutboxDiscardConfirmation = true
+                } label: {
+                    Label("Discard damaged sync queue (keep quarantine copy)", systemImage: "trash")
+                }
+                Text("Your weigh-ins themselves are saved in History and are not affected either way.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Button("Retry now") {
                 model.retrySyncNow()
             }
@@ -303,6 +323,26 @@ struct ContentView: View {
             Text("New weigh-ins are saved on this device first, then upload automatically when a connection is available. Uploads happen while the app is used or reopened — saving locally works offline either way.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+        .confirmationDialog(
+            "Restore sync queue from backup?",
+            isPresented: $showOutboxRestoreConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Restore backup queue") { model.restoreOutboxFromBackup() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The damaged queue file is kept unchanged as a quarantine copy, and the backup queue takes its place. Nothing already synced is sent again.")
+        }
+        .confirmationDialog(
+            "Discard damaged sync queue?",
+            isPresented: $showOutboxDiscardConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Discard damaged queue", role: .destructive) { model.discardUnreadableOutbox() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The damaged queue file is kept unchanged as a quarantine copy and removed from use. Pending uploads ONLY in that damaged file will not be sent; your History weigh-ins stay saved on this device.")
         }
     }
 

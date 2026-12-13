@@ -63,11 +63,14 @@ the one verified to build):
 Unit tests (parser + composition math, pure Swift, no hardware):
 
 ```sh
-swift test   # 112 tests: Kotlin test vectors incl. a real BENBO capture,
-             # synthetic V20/V11/VF0 frames, OkOkV2Lib cross-checks,
+swift test   # 166 tests (1 env-gated E2E skip without the harness):
+             # Kotlin test vectors incl. a real BENBO capture, synthetic
+             # V20/V11/VF0 frames, OkOkV2Lib cross-checks,
              # MeasurementHistoryStore migration/corruption/atomicity tests,
-             # finalization-latch/capture/payload (GV mirror) tests, and
-             # device-slot/pairing/Keychain-protocol tests
+             # finalization-latch/capture/payload (GV mirror) tests,
+             # device-slot/pairing/Keychain-protocol tests, and the M10.8
+             # paired-identity/outbox/sender/reconciliation suites.
+             # Scripts/health-sync-e2e.sh runs the real-server E2E test.
 ```
 
 App sources are wrapped in `#if canImport(SwiftUI)` so the package also
@@ -107,7 +110,7 @@ in `Resources/`, copied to the bundle root via the `resources:` list and
 declared through `CFBundleIcons` in `Info.plist`. The artwork is composited
 from openScale's upstream `fastlane/.../icon.png` (same GPL project).
 
-## Recuerdos capture & pairing (M10.7)
+## Recuerdos capture, pairing & sync (M10.7 + M10.8)
 
 New weigh-ins are finalized exactly once per scan session and frozen
 with immutable capture metadata (profile snapshot with
@@ -118,9 +121,28 @@ Recuerdos expects (11 presence-explicit values with provenance
 stamps); legacy history records carry no capture and stay
 `unknown_legacy` forever. The Recuerdos card lets you save the
 server URL and pair by pasting a one-time token from Recuerdos
-Settings — the issued device credential is stored in iOS Keychain
-only. **Nothing uploads yet**: the durable outbox/sync is the next
-milestone (M10.8).
+Settings — the paired identity bundle (device credential + stable
+opaque owner scope) is stored as one atomic item in iOS Keychain
+only. Credential-only items from M10.7 are treated as unverified for
+sync and require one re-pair.
+
+Since M10.8, every finalized weigh-in captured while paired is
+durably queued in a dedicated local outbox (`health-outbox.json`,
+verify-before-commit writes beside the history) under its captured
+owner scope **before** any network attempt, then uploaded
+single-flight in creation order with byte-identical retries,
+persisted backoff/`Retry-After`, and strict acknowledgement checks
+(a lost response replays safely against server idempotency).
+A `401` pauses sync until re-pairing; re-pairing to a different
+account parks the old queue as owner-scope mismatch instead of
+sending it. Captures made while unpaired stay local-only, and
+legacy history is never uploaded. Delivery is foreground +
+reachability driven (no background guarantee — crashing or
+force-quitting can delay, never lose, a queued weigh-in). History
+rows show honest per-measurement sync states; synced rows are
+preserved locally because device credentials cannot delete server
+events. `Scripts/health-sync-e2e.sh` proves the full loop against
+a real Recuerdos server with response-loss injection.
 
 ## Known limitations / TODO
 

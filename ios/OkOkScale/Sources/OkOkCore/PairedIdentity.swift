@@ -14,9 +14,13 @@ import Foundation
 ///   refuse cross-owner delivery after a re-pair. It is never derived
 ///   from user/household IDs, emails, names, or profile data.
 ///
-/// Neither value may ever appear in UserDefaults, history JSON,
-/// the outbox (the scope travels in the outbox as an entry key —
-/// the credential never does), diagnostics, or logs.
+/// The credential may only ever live in the Keychain bundle: never
+/// in UserDefaults, history JSON, the outbox, diagnostics, or logs.
+/// The owner scope is a non-secret identifier that *does* persist
+/// by design — in capture metadata in history JSON and as the
+/// entry key in the outbox — but it must likewise never appear in
+/// logs, diagnostics, UI status text, or the ingestion body, and
+/// it grants no authorization anywhere.
 public struct PairedIdentity: Equatable, Sendable {
     public var credential: String
     public var ownerScope: String
@@ -97,6 +101,36 @@ public enum PairedIdentityLoadState: Equatable, Sendable {
         case .none: return false
         case .verified, .unverifiedLegacyCredential, .corrupt: return true
         }
+    }
+}
+
+/// Record that a verified identity has been *applied* to the
+/// durable outbox (pause cleared / mismatched queue parked).
+/// Pairing saves the Keychain bundle first and applies it to the
+/// outbox second; a crash in between leaves the new bundle
+/// unapplied. The app persists this record (scope + SHA-256
+/// fingerprint of the credential — a one-way digest that cannot
+/// authenticate anything) and, on launch, re-applies when the
+/// current identity differs from the record, rather than leaving
+/// the current owner's queue paused forever.
+public struct PairedIdentityApplication: Equatable, Sendable {
+    public var ownerScope: String
+    public var credentialFingerprint: String
+
+    public init(ownerScope: String, credentialFingerprint: String) {
+        self.ownerScope = ownerScope
+        self.credentialFingerprint = credentialFingerprint
+    }
+
+    public init(identity: PairedIdentity) {
+        self.ownerScope = identity.ownerScope
+        self.credentialFingerprint = SHA256.hexDigest(of: identity.credential)
+    }
+
+    /// True when `identity` has not been applied to the outbox yet
+    /// (no record, different scope, or a rotated credential).
+    public static func needsApplication(identity: PairedIdentity, applied: PairedIdentityApplication?) -> Bool {
+        applied != PairedIdentityApplication(identity: identity)
     }
 }
 

@@ -75,8 +75,12 @@ public struct HealthOutboxReconciler {
         }
         let eventId = measurement.id.uuidString
         let snapshot = try outbox.load()
-        if snapshot.receipt(eventId: eventId) != nil {
-            return .alreadyReceipted
+        if let receipt = snapshot.receipt(eventId: eventId) {
+            // A receipt under a different scope for the same event
+            // ID is a collision to report, never a silent no-op:
+            // the captured measurement must not be attributed to
+            // the receipt's owner (scope is not in the payload).
+            return receipt.ownerScope == ownerScope ? .alreadyReceipted : .collisionParked
         }
 
         // Build deterministically from immutable capture metadata
@@ -93,6 +97,14 @@ public struct HealthOutboxReconciler {
         }
 
         if let existing = snapshot.entry(eventId: eventId) {
+            if existing.ownerScope != ownerScope {
+                // Same event ID captured under a different scope
+                // than the queued entry: fail closed. The existing
+                // entry is parked for owner action, never sent
+                // under the capture's scope by attribution drift.
+                try outbox.markParked(eventId: eventId, category: HealthOutboxErrorCategory.contractMismatch)
+                return .collisionParked
+            }
             if existing.state == .parked {
                 // Attention already recorded (builder failure or
                 // permanent rejection): reconciliation never
@@ -268,6 +280,9 @@ public enum HealthDeliveryStop: Equatable, Sendable {
     /// Transient failure: head entry rescheduled; later entries
     /// were not skipped ahead to.
     case transientBackoff
+    /// Identity or server URL changed mid-run (e.g. credential
+    /// removed): this run stops; a later run re-reads config.
+    case configurationChanged
     /// Outbox I/O failed; sending stopped fail-closed.
     case outboxUnavailable
 }
@@ -376,13 +391,26 @@ public final class HealthOutboxSender: @unchecked Sendable {
             return summary
         }
         guard let baseURL = baseURLProvider(),
-              RecuerdosServerURL.validatedBaseURL(from: baseURL.absoluteString) != nil
+              let validatedBaseURL = RecuerdosServerURL.validatedBaseURL(from: baseURL.absoluteString)
         else {
             summary.stopReason = .invalidServerURL
             return summary
         }
 
         while true {
+            // Re-validate configuration every iteration: removing
+            // the credential or changing the server URL mid-run
+            // stops this run instead of draining the queue under
+            // stale captured configuration.
+            guard let currentIdentity = (try? identityStore.loadIdentity()) ?? nil,
+                  currentIdentity.credential == identity.credential,
+                  currentIdentity.ownerScope == identity.ownerScope,
+                  let currentBase = baseURLProvider(),
+                  RecuerdosServerURL.validatedBaseURL(from: currentBase.absoluteString) == validatedBaseURL
+            else {
+                summary.stopReason = .configurationChanged
+                return summary
+            }
             let snapshot: HealthOutboxSnapshot
             do {
                 snapshot = try outbox.load()
@@ -425,6 +453,22 @@ public final class HealthOutboxSender: @unchecked Sendable {
                 }
             }
 
+            // Integrity: recompute the fingerprint over the exact
+            // persisted bytes. A mismatch (tampered/corrupt entry
+            // that somehow loaded) parks fail-closed — the altered
+            // bytes are never sent.
+            guard head.payloadFingerprint == SHA256.hexDigest(of: payloadJSON) else {
+                do {
+                    try outbox.markParked(eventId: head.eventId, category: HealthOutboxErrorCategory.contractMismatch)
+                    summary.parkedEventIds.append(head.eventId)
+                    onSyncingEventChange(nil)
+                    continue
+                } catch {
+                    summary.stopReason = .outboxUnavailable
+                    return summary
+                }
+            }
+
             // Persist attempt bookkeeping BEFORE the network. A
             // crash after this point retries the identical bytes.
             do {
@@ -438,7 +482,7 @@ public final class HealthOutboxSender: @unchecked Sendable {
             onSyncingEventChange(head.eventId)
 
             var request = URLRequest(
-                url: RecuerdosServerURL.ingestionURL(base: baseURL),
+                url: RecuerdosServerURL.ingestionURL(base: validatedBaseURL),
                 timeoutInterval: 30
             )
             request.httpMethod = "POST"

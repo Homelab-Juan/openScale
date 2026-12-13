@@ -135,6 +135,12 @@ final class PairingTests: XCTestCase {
         XCTAssertTrue(URLSessionTransport.isBlockedRedirect(from: https, to: httpsOther))
         XCTAssertTrue(URLSessionTransport.isBlockedRedirect(from: https, to: http))
         XCTAssertFalse(URLSessionTransport.isBlockedRedirect(from: https, to: httpsSameHost))
+        // Same host, different port is a different origin: blocked.
+        let httpsOtherPort = URL(string: "https://example.com:8443/api")!
+        XCTAssertTrue(URLSessionTransport.isBlockedRedirect(from: https, to: httpsOtherPort))
+        // Explicit default port equals implicit: not blocked.
+        let httpsExplicit443 = URL(string: "https://example.com:443/other")!
+        XCTAssertFalse(URLSessionTransport.isBlockedRedirect(from: https, to: httpsExplicit443))
     }
 
     // MARK: - Credential store (fake-backed semantics)

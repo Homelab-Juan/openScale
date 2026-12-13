@@ -23,7 +23,14 @@ import Glibc
 /// (`delivered` / `discarded`). Receipts carry no measurement
 /// values and no credentials; they exist so startup reconciliation
 /// can never re-enqueue an event that already reached a terminal
-/// state.
+/// state. Receipts are retained indefinitely in v1 (mirroring the
+/// server's indefinite idempotency retention): pruning one could
+/// resurrect a delivered/discarded event after a history restore,
+/// and at personal weigh-in volume the whole-file rewrite cost is
+/// negligible. A corrupt/unsupported primary is never silently
+/// emptied — deliberate recovery (`restoreFromBackup` /
+/// `quarantineCorruptPrimaryAndRemove`, mirroring the history
+/// store) quarantines it byte-for-byte first.
 
 /// Generic, stable error categories persisted on entries. Values
 /// here must never contain measurement data, scopes, credentials,
@@ -223,14 +230,26 @@ public enum HealthEnqueueOutcome: Equatable, Sendable {
 
 public enum HealthOutboxStoreError: Error, Equatable, Sendable {
     public enum Stage: String, Equatable, Sendable {
-        case createDirectory, readPrimary, encode, writeTemporary
+        case createDirectory, readPrimary, readBackup, encode, writeTemporary
         case verifyTemporary, backupPrimary, replacePrimary, verifyCommitted, rollbackCommitted
+        case quarantinePrimary, removePrimary
     }
 
     case corrupted(byteCount: Int, fingerprint: String)
+    case corruptedBackup(byteCount: Int, fingerprint: String)
     case unsupportedVersion(found: Int, supported: Int)
+    case backupMissing
+    case refusingRestoreOverValidPrimary
+    case refusingDiscardOfValidPrimary
     case verificationFailed(stage: Stage)
     case ioFailed(stage: Stage, domain: String, code: Int)
+}
+
+/// Inspection result for the rolling backup (value-free counts).
+public enum HealthOutboxBackupInspection: Equatable, Sendable {
+    case absent
+    case valid(queuedCount: Int, receiptCount: Int)
+    case invalid
 }
 
 /// Versioned on-disk envelope for the outbox.
@@ -336,6 +355,106 @@ public final class HealthOutboxStore: @unchecked Sendable { // all state behind 
         }
     }
 
+    /// Classifies the rolling backup without mutating anything.
+    public func inspectBackup() -> HealthOutboxBackupInspection {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: backupURL.path) else { return .absent }
+        guard let data = try? Data(contentsOf: backupURL) else { return .invalid }
+        switch Self.classify(data) {
+        case .current(let envelope):
+            return .valid(queuedCount: envelope.entries.count, receiptCount: envelope.receipts.count)
+        case .corrupted, .unsupported:
+            return .invalid
+        }
+    }
+
+    /// Deliberate recovery: replaces an unreadable primary with the
+    /// rolling backup's envelope. The corrupt primary is first
+    /// quarantined byte-for-byte; the backup is not overwritten
+    /// with the corrupt bytes. Refuses over a valid primary.
+    @discardableResult
+    public func restoreFromBackup() throws -> HealthOutboxSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        var primaryBytes: Data?
+        switch try readPrimary() {
+        case .absent:
+            break
+        case .present(let data, let classification):
+            switch classification {
+            case .current:
+                throw HealthOutboxStoreError.refusingRestoreOverValidPrimary
+            case .corrupted, .unsupported:
+                primaryBytes = data
+            }
+        }
+        guard FileManager.default.fileExists(atPath: backupURL.path) else {
+            throw HealthOutboxStoreError.backupMissing
+        }
+        let backupData: Data
+        do {
+            backupData = try Data(contentsOf: backupURL)
+        } catch {
+            throw Self.ioError(.readBackup, error)
+        }
+        let backupEnvelope: HealthOutboxEnvelope
+        switch Self.classify(backupData) {
+        case .current(let envelope):
+            backupEnvelope = envelope
+        case .corrupted(let byteCount, let fingerprint):
+            throw HealthOutboxStoreError.corruptedBackup(byteCount: byteCount, fingerprint: fingerprint)
+        case .unsupported(let found):
+            throw HealthOutboxStoreError.unsupportedVersion(found: found, supported: HealthOutboxEnvelope.currentSchemaVersion)
+        }
+        if let primaryBytes {
+            try publishAtomically(primaryBytes, to: nextQuarantineURL(), stage: .quarantinePrimary)
+        }
+        // previousPrimaryBytes nil: the rolling backup must not be
+        // overwritten during restore (it is the recovery source).
+        try commit(envelope: backupEnvelope, previousPrimaryBytes: nil)
+        return backupEnvelope.snapshot
+    }
+
+    /// Deliberate "start empty": quarantines a byte-exact copy of
+    /// the corrupt/unsupported primary, then removes it (next load
+    /// is an empty, writable queue). Refuses over a valid primary.
+    /// Backups are retained. Queued payloads in the damaged file
+    /// are NOT recovered by this path — restore-from-backup is the
+    /// preservation path; this is the last-resort unblock.
+    public func quarantineCorruptPrimaryAndRemove() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        switch try readPrimary() {
+        case .absent:
+            return
+        case .present(let data, let classification):
+            switch classification {
+            case .current:
+                throw HealthOutboxStoreError.refusingDiscardOfValidPrimary
+            case .corrupted, .unsupported:
+                try publishAtomically(data, to: nextQuarantineURL(), stage: .quarantinePrimary)
+                do {
+                    try FileManager.default.removeItem(at: fileURL)
+                } catch {
+                    throw Self.ioError(.removePrimary, error)
+                }
+                fsyncDirectory(at: fileURL.deletingLastPathComponent())
+            }
+        }
+    }
+
+    private func nextQuarantineURL() -> URL {
+        let base = URL(fileURLWithPath: fileURL.path + ".quarantine")
+        if !FileManager.default.fileExists(atPath: base.path) { return base }
+        var suffix = 2
+        while true {
+            let candidate = URL(fileURLWithPath: base.path + "-\(suffix)")
+            if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+            suffix += 1
+        }
+    }
+
     // MARK: - Mutations
 
     /// Durably queue an immutable payload. Idempotent for the same
@@ -346,12 +465,16 @@ public final class HealthOutboxStore: @unchecked Sendable { // all state behind 
         let fingerprint = SHA256.hexDigest(of: payloadJSON)
         var outcome: HealthEnqueueOutcome = .collision
         try mutate { envelope in
-            if envelope.receipts.contains(where: { $0.eventId.caseInsensitiveCompare(eventId) == .orderedSame }) {
-                outcome = .alreadyReceipted
+            if let receipt = envelope.receipts.first(where: { $0.eventId.caseInsensitiveCompare(eventId) == .orderedSame }) {
+                // Scope divergence on a terminal event is a
+                // collision, never a silent receipted no-op.
+                outcome = receipt.ownerScope == ownerScope && receipt.payloadFingerprint == fingerprint
+                    ? .alreadyReceipted : .collision
                 return
             }
             if let existing = envelope.entries.first(where: { $0.eventId.caseInsensitiveCompare(eventId) == .orderedSame }) {
-                outcome = existing.payloadJSON == payloadJSON ? .alreadyQueuedSamePayload : .collision
+                outcome = existing.ownerScope == ownerScope && existing.payloadJSON == payloadJSON
+                    ? .alreadyQueuedSamePayload : .collision
                 return
             }
             envelope.entries.append(HealthOutboxEntry(
@@ -378,9 +501,12 @@ public final class HealthOutboxStore: @unchecked Sendable { // all state behind 
     public func enqueueParked(eventId: String, ownerScope: String, category: String, createdAtMs: Int64) throws -> HealthEnqueueOutcome {
         var outcome: HealthEnqueueOutcome = .collision
         try mutate { envelope in
-            if envelope.receipts.contains(where: { $0.eventId.caseInsensitiveCompare(eventId) == .orderedSame })
-                || envelope.entries.contains(where: { $0.eventId.caseInsensitiveCompare(eventId) == .orderedSame }) {
-                outcome = .alreadyQueuedSamePayload
+            if let existing = envelope.entries.first(where: { $0.eventId.caseInsensitiveCompare(eventId) == .orderedSame }) {
+                outcome = existing.ownerScope == ownerScope ? .alreadyQueuedSamePayload : .collision
+                return
+            }
+            if let receipt = envelope.receipts.first(where: { $0.eventId.caseInsensitiveCompare(eventId) == .orderedSame }) {
+                outcome = receipt.ownerScope == ownerScope ? .alreadyQueuedSamePayload : .collision
                 return
             }
             envelope.entries.append(HealthOutboxEntry(
@@ -537,7 +663,8 @@ public final class HealthOutboxStore: @unchecked Sendable { // all state behind 
         let decoder = JSONDecoder()
         if let probe = try? decoder.decode(SchemaVersionProbe.self, from: data) {
             if probe.schemaVersion == HealthOutboxEnvelope.currentSchemaVersion {
-                if let envelope = try? decoder.decode(HealthOutboxEnvelope.self, from: data) {
+                if let envelope = try? decoder.decode(HealthOutboxEnvelope.self, from: data),
+                   Self.structurallyValid(envelope) {
                     return .current(envelope)
                 }
                 return .corrupted(byteCount: data.count, fingerprint: MeasurementHistoryStore.fingerprint(of: data))
@@ -545,6 +672,46 @@ public final class HealthOutboxStore: @unchecked Sendable { // all state behind 
             return .unsupported(found: probe.schemaVersion)
         }
         return .corrupted(byteCount: data.count, fingerprint: MeasurementHistoryStore.fingerprint(of: data))
+    }
+
+    /// Structural invariants beyond decodability. An envelope that
+    /// decodes but violates these (duplicate event IDs, a payload
+    /// whose fingerprint/payload-internal eventId does not match
+    /// its entry, a sequence counter behind issued sequences,
+    /// terminal states persisted as entries) is treated as
+    /// corrupt: mutations refuse over it and the file is left
+    /// untouched for deliberate quarantine/restore — a tampered
+    /// payload is never silently sent.
+    static func structurallyValid(_ envelope: HealthOutboxEnvelope) -> Bool {
+        guard envelope.nextSequence >= 1 else { return false }
+        var seenIds = Set<String>()
+        var maxSequence: Int64 = 0
+        for entry in envelope.entries {
+            let key = entry.eventId.lowercased()
+            guard seenIds.insert(key).inserted else { return false }
+            guard entry.state != .delivered, entry.state != .discarded else { return false }
+            maxSequence = max(maxSequence, entry.sequence)
+            if let payload = entry.payloadJSON {
+                guard entry.payloadFingerprint == SHA256.hexDigest(of: payload) else { return false }
+                guard payloadEventId(payload)?.caseInsensitiveCompare(entry.eventId) == .orderedSame else { return false }
+            } else {
+                // Payload-less entries are builder-failure parked
+                // records only.
+                guard entry.payloadFingerprint == nil, entry.state == .parked else { return false }
+            }
+        }
+        for receipt in envelope.receipts {
+            let key = receipt.eventId.lowercased()
+            guard seenIds.insert(key).inserted else { return false }
+            guard receipt.terminalState == .delivered || receipt.terminalState == .discarded else { return false }
+            maxSequence = max(maxSequence, receipt.sequence)
+        }
+        return envelope.nextSequence > maxSequence
+    }
+
+    private static func payloadEventId(_ payloadJSON: String) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(payloadJSON.utf8)) as? [String: Any] else { return nil }
+        return object["eventId"] as? String
     }
 
     private func readPrimary() throws -> PrimaryRead {
@@ -780,8 +947,14 @@ public enum SHA256 {
                 let t2 = s0 &+ maj
                 hh = g; g = f; f = e; e = d &+ t1; d = c; c = b; b = a; a = t1 &+ t2
             }
-            h[0] &+= a; h[1] &+= b; h[2] &+= c; h[3] &+= d
-            h[4] &+= e; h[5] &+= f; h[6] &+= g; h[7] &+= hh
+            h[0] &+= a
+            h[1] &+= b
+            h[2] &+= c
+            h[3] &+= d
+            h[4] &+= e
+            h[5] &+= f
+            h[6] &+= g
+            h[7] &+= hh
         }
         return h.flatMap { [UInt8($0 >> 24), UInt8(($0 >> 16) & 0xff), UInt8(($0 >> 8) & 0xff), UInt8($0 & 0xff)] }
     }

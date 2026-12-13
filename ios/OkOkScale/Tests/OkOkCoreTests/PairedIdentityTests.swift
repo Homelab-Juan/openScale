@@ -109,6 +109,28 @@ final class PairedIdentityTests: XCTestCase {
         XCTAssertFalse(store.hasStoredMaterial())
     }
 
+    func testAppliedRecordDetectsUnappliedPairing() {
+        let rotated = PairedIdentity(credential: PairingTests.canonicalCredential(0x67), ownerScope: ownerScope)
+        let otherScope = PairedIdentity(credential: credential, ownerScope: PairingTests.canonicalScope(0x66))
+        // No record yet -> needs application.
+        XCTAssertTrue(PairedIdentityApplication.needsApplication(identity: identity, applied: nil))
+        // Exact record -> applied.
+        XCTAssertFalse(PairedIdentityApplication.needsApplication(
+            identity: identity, applied: PairedIdentityApplication(identity: identity)))
+        // Credential rotation (same scope) -> needs application:
+        // this is the pairing crash window (H2) detection.
+        XCTAssertTrue(PairedIdentityApplication.needsApplication(
+            identity: rotated, applied: PairedIdentityApplication(identity: identity)))
+        // Different owner scope -> needs application.
+        XCTAssertTrue(PairedIdentityApplication.needsApplication(
+            identity: otherScope, applied: PairedIdentityApplication(identity: identity)))
+        // Fingerprint is a digest, never the credential itself.
+        let record = PairedIdentityApplication(identity: identity)
+        XCTAssertEqual(record.credentialFingerprint.count, 64)
+        XCTAssertNotEqual(record.credentialFingerprint, credential)
+        XCTAssertFalse(record.credentialFingerprint.contains("hdev_"))
+    }
+
     func testEncodeRejectsMalformedIdentity() {
         XCTAssertThrowsError(try PairedIdentityCodec.encode(PairedIdentity(credential: "x", ownerScope: ownerScope)))
         XCTAssertThrowsError(try PairedIdentityCodec.encode(PairedIdentity(credential: credential, ownerScope: "x")))

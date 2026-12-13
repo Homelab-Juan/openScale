@@ -85,12 +85,25 @@ public struct URLSessionTransport: HTTPTransport {
         from.scheme?.lowercased() == "https" && to.scheme?.lowercased() == "http"
     }
 
-    /// Redirects are refused on downgrade or cross-host hop: the
-    /// exchange POST body carries the one-time pairing token and
-    /// must never be forwarded to another origin.
+    /// Effective port with scheme defaults (443/https, 80/http).
+    static func effectivePort(of url: URL) -> Int? {
+        if let port = url.port { return port }
+        switch url.scheme?.lowercased() {
+        case "https": return 443
+        case "http": return 80
+        default: return nil
+        }
+    }
+
+    /// Redirects are refused on downgrade, cross-host hop, or port
+    /// change: the exchange POST body carries the one-time pairing
+    /// token (and the ingestion POST a bearer credential) and must
+    /// never be forwarded to another origin — a different port is
+    /// a different origin even on the same host.
     public static func isBlockedRedirect(from: URL, to: URL) -> Bool {
         isDowngradeRedirect(from: from, to: to)
             || from.host?.lowercased() != to.host?.lowercased()
+            || effectivePort(of: from) != effectivePort(of: to)
     }
 
     private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
@@ -139,8 +152,11 @@ public enum PairingError: Error, Equatable, Sendable {
     /// server-side; re-pair with a fresh token.
     case malformedResponse
     /// Exchange succeeded but local credential storage failed; the
-    /// previously stored credential is untouched and the new one
-    /// was shown exactly once, so pairing must be repeated.
+    /// new credential was shown exactly once, so pairing must be
+    /// repeated. The storage layer itself left any prior bundle
+    /// untouched — but the server exchange already revoked the
+    /// prior credential atomically, so the app layer deliberately
+    /// removes that now-dead local copy (see AppModel.pair).
     case credentialStorageFailed
 
     /// Whether the pasted pairing token should be discarded by the
@@ -204,7 +220,11 @@ private struct PairingExchangeResponse: Decodable {
 /// never blindly retried after an ambiguous timeout. The previous
 /// local identity bundle is replaced (atomically, one Keychain
 /// item) only after a successful exchange response has been
-/// validated and safely stored; failures leave it untouched. Both
+/// validated and safely stored; rejected/malformed/ambiguous
+/// failures leave it untouched (the one exception is a storage
+/// failure after a committed exchange, where the app layer removes
+/// the server-revoked prior copy — see `credentialStorageFailed`).
+/// Both
 /// response fields are required and validated before storage: a
 /// credential without a scope never enables synchronization.
 public final class PairingClient: Sendable {
@@ -231,7 +251,8 @@ public final class PairingClient: Sendable {
     public func exchange(baseURL: URL, pairingToken rawToken: String) async throws {
         // Defense in depth: never send the token to a URL the
         // configuration validator would reject, whoever built it.
-        guard RecuerdosServerURL.validatedBaseURL(from: baseURL.absoluteString) != nil else {
+        // The request is built from the *validated* URL form.
+        guard let validatedBaseURL = RecuerdosServerURL.validatedBaseURL(from: baseURL.absoluteString) else {
             throw PairingError.invalidServerURL
         }
         let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -241,7 +262,7 @@ public final class PairingClient: Sendable {
         guard UUID(uuidString: slot) != nil else { throw PairingError.invalidDeviceSlot }
 
         var request = URLRequest(
-            url: RecuerdosServerURL.exchangeURL(base: baseURL),
+            url: RecuerdosServerURL.exchangeURL(base: validatedBaseURL),
             timeoutInterval: 15
         )
         request.httpMethod = "POST"

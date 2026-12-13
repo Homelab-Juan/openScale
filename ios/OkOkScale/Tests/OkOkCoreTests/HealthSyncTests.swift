@@ -686,6 +686,52 @@ final class HealthSyncTests: XCTestCase {
         }
     }
 
+    func testSameEventDifferentScopeCollisionParksFailClosed() throws {
+        // Review M3: the scope is not in the payload, so identical
+        // bytes under a different captured scope must still be a
+        // collision — never attributed to the queued entry's owner.
+        let dir = try tempDir()
+        let clock = TestClock()
+        let outbox = outboxStore(in: dir)
+        let id = UUID()
+        let a = measurement(id: id, ownerScope: scopeA)
+        let b = measurement(id: id, ownerScope: scopeB)
+        let reconciler = HealthOutboxReconciler(outbox: outbox)
+        _ = try reconciler.enqueue(a, atMs: clock.read())
+        XCTAssertEqual(try reconciler.enqueue(b, atMs: clock.read()), .collisionParked)
+        let snapshot = try outbox.load()
+        XCTAssertEqual(snapshot.entries.count, 1)
+        XCTAssertEqual(snapshot.entries.first?.ownerScope, scopeA)
+        XCTAssertEqual(snapshot.entries.first?.state, .parked)
+        XCTAssertEqual(snapshot.entries.first?.lastErrorCategory, "contract_mismatch")
+    }
+
+    func testSenderStopsWhenIdentityRemovedMidRun() async throws {
+        // Review M4: removing the credential mid-run stops the
+        // loop before the next entry — no stale-credential drain.
+        let dir = try tempDir()
+        let clock = TestClock()
+        let outbox = outboxStore(in: dir)
+        let first = measurement(ownerScope: scopeA)
+        let second = measurement(ownerScope: scopeA, date: utcDate(16))
+        let reconciler = HealthOutboxReconciler(outbox: outbox)
+        _ = try reconciler.enqueue(first, atMs: clock.read())
+        _ = try reconciler.enqueue(second, atMs: clock.read())
+        let identities = identityStore(PairedIdentity(credential: credentialA, ownerScope: scopeA))
+        let transport = RecordingTransport { request in
+            // Simulate the user removing the credential right after
+            // the first upload lands.
+            _ = try? identities.deleteIdentity()
+            return (Self.ackData(eventId: Self.requestEventId(request), replayed: false), Self.httpResponse(status: 201))
+        }
+        let sender = makeSender(transport: transport, outbox: outbox, identity: identities, clock: clock)
+        let summary = await sender.deliverEligible()
+        XCTAssertEqual(summary.deliveredEventIds, [first.id.uuidString])
+        XCTAssertEqual(summary.stopReason, .configurationChanged)
+        XCTAssertEqual(transport.eventIdsSent(), [first.id.uuidString], "second entry not attempted after removal")
+        XCTAssertEqual(try outbox.load().entry(eventId: second.id.uuidString)?.state, .pending)
+    }
+
     func testReceiptPreventsReenqueueAfterHistoryRestore() throws {
         // A delivered/discarded measurement that reappears in
         // history (e.g. backup restore) must not be re-queued.

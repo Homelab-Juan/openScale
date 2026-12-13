@@ -155,6 +155,16 @@ final class AppModel: ObservableObject {
     @Published private(set) var pairedNeedsRepair = false
     /// Last verified server acknowledgement, when known locally.
     @Published private(set) var lastSyncedDate: Date?
+    /// True while the outbox file itself is unreadable (corrupt or
+    /// unsupported): sync is wedged until deliberate recovery.
+    @Published private(set) var outboxNeedsAttention = false
+    /// Value-free diagnostics over the outbox primary/backup.
+    @Published private(set) var outboxDiagnosticsText = ""
+    /// Queued count of the rolling backup recovery candidate.
+    @Published private(set) var outboxBackupQueuedCount: Int?
+    /// Set when a sync trigger arrives while a run is in flight,
+    /// so the running loop re-checks the queue before finishing.
+    private var synchronizeAgainRequested = false
 
     var waitingSyncCount: Int { syncSnapshot.pendingCount + syncSnapshot.retryScheduledCount }
     var retryingSyncCount: Int { syncSnapshot.retryScheduledCount }
@@ -374,7 +384,11 @@ final class AppModel: ObservableObject {
     }
 
     private func verifiedIdentity() -> PairedIdentity? {
-        (try? identityStore.loadIdentity()) ?? nil
+        // One immediate retry absorbs a transient Keychain hiccup
+        // at the settled frame; a persistent failure still yields
+        // nil (capture stays local-only — never guess an owner).
+        if let identity = (try? identityStore.loadIdentity()) ?? nil { return identity }
+        return (try? identityStore.loadIdentity()) ?? nil
     }
 
     /// Save-first commit for finalized measurements: throws without
@@ -424,13 +438,27 @@ final class AppModel: ObservableObject {
     ///   queue entry the user asked to delete.
     /// - Local-only/legacy rows delete as before.
     func deleteMeasurement(_ measurement: OkOkMeasurement) {
-        refreshSyncState()
-        if let receipt = syncSnapshot.receipt(eventId: measurement.id.uuidString),
+        // Decide from a FRESH load, never the cached snapshot: if
+        // the queue cannot be read, refuse deletion entirely
+        // rather than deleting the row while its entry survives
+        // (and would upload without a local row).
+        let fresh: HealthOutboxSnapshot
+        do {
+            fresh = try outboxStore.load()
+            syncSnapshot = fresh
+            outboxNeedsAttention = false
+        } catch {
+            syncMessage = Self.genericOutboxErrorMessage
+            outboxNeedsAttention = true
+            refreshOutboxDiagnostics()
+            return
+        }
+        if let receipt = fresh.receipt(eventId: measurement.id.uuidString),
            receipt.terminalState == .delivered {
             syncMessage = "This weigh-in is already synced to Recuerdos, so it stays here as well — deleting it on this device would not delete it on the server."
             return
         }
-        if syncSnapshot.entry(eventId: measurement.id.uuidString) != nil {
+        if fresh.entry(eventId: measurement.id.uuidString) != nil {
             do {
                 _ = try outboxStore.discard(eventId: measurement.id.uuidString, atMs: Self.nowMs())
             } catch {
@@ -462,20 +490,104 @@ final class AppModel: ObservableObject {
     func refreshSyncState() {
         do {
             syncSnapshot = try outboxStore.load()
+            outboxNeedsAttention = false
             lastSyncedDate = syncSnapshot.lastDeliveredAtMs.map {
                 Date(timeIntervalSince1970: Double($0) / 1000)
             }
         } catch {
             syncMessage = Self.genericOutboxErrorMessage
+            outboxNeedsAttention = true
         }
+        refreshOutboxDiagnostics()
+    }
+
+    private func refreshOutboxDiagnostics() {
+        outboxDiagnosticsText = outboxStore.diagnosticsText()
+        switch outboxStore.inspectBackup() {
+        case .absent, .invalid:
+            outboxBackupQueuedCount = nil
+        case .valid(let queuedCount, _):
+            outboxBackupQueuedCount = queuedCount
+        }
+    }
+
+    /// Deliberate outbox recovery (confirmation lives in the view):
+    /// quarantines the damaged primary byte-for-byte, then the
+    /// rolling backup becomes the queue. Refuses over a valid queue.
+    func restoreOutboxFromBackup() {
+        do {
+            _ = try outboxStore.restoreFromBackup()
+            syncMessage = nil
+        } catch {
+            syncMessage = Self.genericOutboxErrorMessage
+        }
+        refreshSyncState()
+        Task { @MainActor [weak self] in await self?.synchronize() }
+    }
+
+    /// Deliberate "start empty queue": quarantines the damaged
+    /// outbox primary and removes it. History measurements are
+    /// untouched; reconciliation re-queues eligible captures.
+    func discardUnreadableOutbox() {
+        do {
+            try outboxStore.quarantineCorruptPrimaryAndRemove()
+            syncMessage = nil
+        } catch {
+            syncMessage = Self.genericOutboxErrorMessage
+        }
+        refreshSyncState()
+        Task { @MainActor [weak self] in await self?.synchronize() }
+    }
+
+    /// After a history recovery rewound the rows, discard queue
+    /// entries whose measurements no longer exist locally so they
+    /// cannot upload invisibly. Delivered receipts stay (the
+    /// server copies exist); pending history is the user's record.
+    private func discardOrphanedOutboxEntries() {
+        let liveIds = Set(measurements.map { $0.id.uuidString.lowercased() })
+        guard let snapshot = try? outboxStore.load() else {
+            syncMessage = Self.genericOutboxErrorMessage
+            return
+        }
+        for entry in snapshot.entries where !liveIds.contains(entry.eventId.lowercased()) {
+            _ = try? outboxStore.discard(eventId: entry.eventId, atMs: Self.nowMs())
+        }
+        refreshSyncState()
+    }
+
+    // MARK: Applied-identity record (pairing crash window, H2 fix)
+
+    private static let appliedScopeKey = "pairedIdentityAppliedScope"
+    private static let appliedFingerprintKey = "pairedIdentityAppliedFingerprint"
+
+    private func appliedIdentityRecord() -> PairedIdentityApplication? {
+        guard let scope = UserDefaults.standard.string(forKey: Self.appliedScopeKey),
+              let fingerprint = UserDefaults.standard.string(forKey: Self.appliedFingerprintKey)
+        else { return nil }
+        return PairedIdentityApplication(ownerScope: scope, credentialFingerprint: fingerprint)
+    }
+
+    private func markIdentityApplied(_ identity: PairedIdentity) {
+        let record = PairedIdentityApplication(identity: identity)
+        UserDefaults.standard.set(record.ownerScope, forKey: Self.appliedScopeKey)
+        UserDefaults.standard.set(record.credentialFingerprint, forKey: Self.appliedFingerprintKey)
+    }
+
+    private func clearAppliedIdentityRecord() {
+        UserDefaults.standard.removeObject(forKey: Self.appliedScopeKey)
+        UserDefaults.standard.removeObject(forKey: Self.appliedFingerprintKey)
     }
 
     /// Reconcile → enforce current scope → deliver. Single-flight:
     /// concurrent triggers (launch, foreground, reachability,
-    /// enqueue, retry) coalesce; the post-delivery due check picks
-    /// up entries enqueued while a run was in flight.
+    /// enqueue, retry) coalesce via `synchronizeAgainRequested`;
+    /// the loop re-checks the queue before finishing so entries
+    /// enqueued mid-run are never stranded until the next trigger.
     private func synchronize() async {
-        guard !isSyncRunning else { return }
+        guard !isSyncRunning else {
+            synchronizeAgainRequested = true
+            return
+        }
         isSyncRunning = true
         defer {
             isSyncRunning = false
@@ -483,25 +595,39 @@ final class AppModel: ObservableObject {
             refreshSyncState()
             scheduleRetryWakeup()
         }
-        do {
-            _ = try reconciler.reconcile(measurements: measurements, atMs: Self.nowMs())
-            if let identity = verifiedIdentity() {
-                try outboxStore.applyVerifiedIdentity(
-                    ownerScope: identity.ownerScope, atMs: Self.nowMs(),
-                    clearAuthenticationPause: false)
+        while true {
+            synchronizeAgainRequested = false
+            do {
+                _ = try reconciler.reconcile(measurements: measurements, atMs: Self.nowMs())
+                if let identity = verifiedIdentity() {
+                    // Crash-window repair: a bundle saved by pairing
+                    // whose outbox application never ran (record
+                    // mismatch) is applied with pause-clearing;
+                    // an already-applied identity only parks
+                    // mismatches and never clears a 401 pause.
+                    let needsApplication = PairedIdentityApplication.needsApplication(
+                        identity: identity, applied: appliedIdentityRecord())
+                    try outboxStore.applyVerifiedIdentity(
+                        ownerScope: identity.ownerScope, atMs: Self.nowMs(),
+                        clearAuthenticationPause: needsApplication)
+                    if needsApplication {
+                        markIdentityApplied(identity)
+                    }
+                }
+                syncMessage = nil
+            } catch {
+                syncMessage = Self.genericOutboxErrorMessage
+                refreshSyncState()
+                return
             }
-            syncMessage = nil
-        } catch {
-            syncMessage = Self.genericOutboxErrorMessage
             refreshSyncState()
-            return
-        }
-        refreshSyncState()
-        _ = await syncSender.deliverEligible()
-        refreshSyncState()
-        if hasDueEligibleEntry() {
             _ = await syncSender.deliverEligible()
             refreshSyncState()
+            if hasDueEligibleEntry() {
+                _ = await syncSender.deliverEligible()
+                refreshSyncState()
+            }
+            if !synchronizeAgainRequested { break }
         }
     }
 
@@ -539,9 +665,14 @@ final class AppModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             if let identity = verifiedIdentity() {
-                try? outboxStore.applyVerifiedIdentity(
-                    ownerScope: identity.ownerScope, atMs: Self.nowMs(),
-                    clearAuthenticationPause: true)
+                do {
+                    try outboxStore.applyVerifiedIdentity(
+                        ownerScope: identity.ownerScope, atMs: Self.nowMs(),
+                        clearAuthenticationPause: true)
+                    markIdentityApplied(identity)
+                } catch {
+                    syncMessage = Self.genericOutboxErrorMessage
+                }
             }
             await synchronize()
         }
@@ -617,6 +748,8 @@ final class AppModel: ObservableObject {
             historyLoadErrorMessage = nil
             historySaveErrorMessage = nil
             historyMigrationWarningMessage = nil
+            // Rows this restore rewound away must not upload invisibly.
+            discardOrphanedOutboxEntries()
         } catch let error as MeasurementHistoryStoreError {
             historySaveErrorMessage = Self.userMessage(for: error)
         } catch {
@@ -634,6 +767,7 @@ final class AppModel: ObservableObject {
             historyLoadErrorMessage = nil
             historySaveErrorMessage = nil
             historyMigrationWarningMessage = nil
+            discardOrphanedOutboxEntries()
         } catch let error as MeasurementHistoryStoreError {
             historySaveErrorMessage = Self.userMessage(for: error)
         } catch {
@@ -698,6 +832,8 @@ final class AppModel: ObservableObject {
         serverURLDraft = validated.absoluteString
         serverURLBox.urlString = validated.absoluteString
         serverURLSaveErrorMessage = nil
+        // A newly configured server may unblock queued uploads.
+        Task { @MainActor [weak self] in await self?.synchronize() }
     }
 
     /// Paired = verified bundle only. Legacy credential-only items
@@ -722,6 +858,7 @@ final class AppModel: ObservableObject {
                 isPaired = false
                 pairedNeedsRepair = true
                 try? identityStore.deleteIdentity()
+                clearAppliedIdentityRecord()
             }
         } catch {
             // Transient storage failure (e.g. Keychain locked):
@@ -755,6 +892,10 @@ final class AppModel: ObservableObject {
                     try outboxStore.applyVerifiedIdentity(
                         ownerScope: identity.ownerScope, atMs: Self.nowMs(),
                         clearAuthenticationPause: true)
+                    // Recorded only AFTER the application commits:
+                    // a crash before this line leaves the record
+                    // stale, and launch-time detection re-applies.
+                    markIdentityApplied(identity)
                     syncMessage = nil
                 } catch {
                     syncMessage = Self.genericOutboxErrorMessage
@@ -786,6 +927,7 @@ final class AppModel: ObservableObject {
     /// a fresh token) replaces it there atomically.
     func removeStoredCredential() {
         try? identityStore.deleteIdentity()
+        clearAppliedIdentityRecord()
         refreshPairingStatus()
         refreshSyncState()
         pairingMessage = "Credential removed from this device. Queued weigh-ins stay on this device and won't upload until you pair again with a fresh token from Recuerdos Settings."
