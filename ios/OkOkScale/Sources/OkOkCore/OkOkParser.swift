@@ -1,5 +1,18 @@
 import Foundation
 
+/// Weight unit the scale frame itself reported, retained as provenance
+/// at acquisition time (M10.7 Slice D). Canonical weight is always
+/// stored in kg; this describes what the frame claimed before
+/// normalization. `nil` when the frame carries no unit bits
+/// (V20 assumes kg, VF0 has no unit byte) — assumed units are never
+/// reported as observed ones.
+public enum SourceWeightUnit: String, Codable, Equatable, Sendable {
+    case kg
+    case jin
+    case lb
+    case stLb = "st_lb"
+}
+
 /// One decoded OKOK broadcast frame.
 ///
 /// Port of `OkOkHandler` (openScale Android, `core/bluetooth/scales/OkOkHandler.kt`).
@@ -36,6 +49,8 @@ public struct OkOkReading: Equatable, Sendable {
     /// exposes a peripheral's real MAC, but the C0 frame carries its own, which
     /// doubles as a stable device fingerprint on this platform.
     public var embeddedMAC: [UInt8]?
+    /// Unit the frame reported (C0/V11 only; see `SourceWeightUnit`).
+    public var sourceUnit: SourceWeightUnit?
 
     public init(
         variant: Variant,
@@ -43,7 +58,8 @@ public struct OkOkReading: Equatable, Sendable {
         weightKg: Float,
         impedanceOhm: Float?,
         isFinal: Bool,
-        embeddedMAC: [UInt8]? = nil
+        embeddedMAC: [UInt8]? = nil,
+        sourceUnit: SourceWeightUnit? = nil
     ) {
         self.variant = variant
         self.companyID = companyID
@@ -51,6 +67,7 @@ public struct OkOkReading: Equatable, Sendable {
         self.impedanceOhm = impedanceOhm
         self.isFinal = isFinal
         self.embeddedMAC = embeddedMAC
+        self.sourceUnit = sourceUnit
     }
 }
 
@@ -183,19 +200,25 @@ public enum OkOkParser {
 
         // unit ((props >> 3) & 3)
         let kg: Float?
+        let sourceUnit: SourceWeightUnit?
         switch (props >> 3) & 0x3 {
         case unitKG:
             kg = Float(weight) / divider
+            sourceUnit = .kg
         case unitJin:
             kg = Float(weight) / (divider * 2.0)
+            sourceUnit = .jin
         case unitLB:
             kg = (Float(weight) / divider) / kgPerLBV11
+            sourceUnit = .lb
         case unitStLB:
             let stones = Float(weight >> 8)
             let pounds = Float(weight & 0xFF) / divider
             kg = stones * 6.350293 + pounds * 0.453592
+            sourceUnit = .stLb
         default:
             kg = nil
+            sourceUnit = nil
         }
         guard let kg else { return nil }
 
@@ -204,7 +227,8 @@ public enum OkOkParser {
             companyID: companyID,
             weightKg: kg,
             impedanceOhm: nil,
-            isFinal: true
+            isFinal: true,
+            sourceUnit: sourceUnit
         )
     }
 
@@ -240,20 +264,26 @@ public enum OkOkParser {
 
         let rawWeight = u16be(data[idxC0WeightMSB], data[idxC0WeightLSB])
         let kg: Float?
+        let sourceUnit: SourceWeightUnit?
         switch (attrib >> 3) & 0x3 {
         case unitKG:
             kg = Float(rawWeight) / divider
+            sourceUnit = .kg
         case unitJin:
             kg = Float(rawWeight) / divider / 2.0
+            sourceUnit = .jin
         case unitLB:
             // Android: ConverterUtils.toKilogram(raw / divider, LB) == value / 2.20462
             kg = (Float(rawWeight) / divider) / kgPerLBConverter
+            sourceUnit = .lb
         case unitStLB:
             let stones = Float(data[idxC0WeightMSB])
             let pounds = Float(data[idxC0WeightLSB]) / divider
             kg = stones * 6.350293 + pounds * 0.453592
+            sourceUnit = .stLb
         default:
             kg = nil
+            sourceUnit = nil
         }
         guard let kg else { return nil }
 
@@ -266,7 +296,8 @@ public enum OkOkParser {
             weightKg: kg,
             impedanceOhm: impedance,
             isFinal: isStable,
-            embeddedMAC: mac
+            embeddedMAC: mac,
+            sourceUnit: sourceUnit
         )
     }
 

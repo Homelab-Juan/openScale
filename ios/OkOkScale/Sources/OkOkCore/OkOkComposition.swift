@@ -84,6 +84,13 @@ public struct OkOkComposition: Codable, Equatable, Sendable {
 }
 
 /// One saved measurement (settled reading + optional composition).
+///
+/// `capture` is the immutable M10.7 capture metadata (profile
+/// snapshot, device slot, source unit, precise timestamps). It is
+/// optional so legacy records — which have none of those facts —
+/// decode with `nil` and never gain fabricated provenance. The
+/// on-disk envelope schema version is unchanged: absent-key decoding
+/// keeps old files readable and old builds ignore the new key.
 public struct OkOkMeasurement: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var date: Date
@@ -92,12 +99,14 @@ public struct OkOkMeasurement: Codable, Equatable, Identifiable, Sendable {
     public var weightKg: Float
     public var impedanceOhm: Float?
     public var composition: OkOkComposition?
+    public var capture: HealthCaptureMetadata?
 
     public init(
         id: UUID = UUID(),
         date: Date,
         reading: OkOkReading,
-        composition: OkOkComposition?
+        composition: OkOkComposition?,
+        capture: HealthCaptureMetadata? = nil
     ) {
         self.id = id
         self.date = date
@@ -106,5 +115,6 @@ public struct OkOkMeasurement: Codable, Equatable, Identifiable, Sendable {
         self.weightKg = reading.weightKg
         self.impedanceOhm = reading.impedanceOhm
         self.composition = composition
+        self.capture = capture
     }
 }
