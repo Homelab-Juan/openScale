@@ -4,9 +4,11 @@ import OkOkCore
 
 struct ContentView: View {
     @StateObject private var model = AppModel()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showDebug = false
     @State private var showRestoreConfirmation = false
     @State private var showDiscardConfirmation = false
+    @State private var discardUploadCandidate: OkOkMeasurement?
     /// Transient: never persisted, cleared after pairing attempts
     /// whose token may have been consumed.
     @State private var pairingToken = ""
@@ -26,6 +28,13 @@ struct ContentView: View {
                 .padding()
             }
             .navigationTitle("OKOK Scale")
+            .onChange(of: scenePhase) { _, phase in
+                // Foreground is a delivery trigger (M10.8 Slice G);
+                // the HTTP result stays authoritative.
+                if phase == .active {
+                    model.appDidEnterForeground()
+                }
+            }
         }
     }
 
@@ -177,20 +186,25 @@ struct ContentView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
-    /// Recuerdos server configuration + manual pairing (M10.7
-    /// Slice F). The pairing token is pasted from Recuerdos
-    /// Settings, exchanged once, and never stored; the issued
-    /// credential lives in Keychain. No measurements upload yet —
-    /// the durable outbox arrives in a later milestone.
+    /// Recuerdos server configuration + pairing (M10.7 Slice F)
+    /// and durable-sync status (M10.8 Slice H). The pairing token
+    /// is pasted, exchanged once, never stored; the paired identity
+    /// bundle lives in Keychain. Saved locally never implies server
+    /// acceptance — the History rows carry the per-measurement truth.
     private var recuerdosCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Text("Recuerdos sync").font(.headline)
                 Spacer()
-                Label(model.isPaired ? "Paired" : "Not paired",
+                Label(pairingStateText,
                       systemImage: model.isPaired ? "checkmark.circle.fill" : "circle")
                     .font(.caption)
-                    .foregroundStyle(model.isPaired ? Color.green : Color.secondary)
+                    .foregroundStyle(model.isPaired ? Color.green : (model.pairedNeedsRepair ? Color.orange : Color.secondary))
+            }
+            if model.pairedNeedsRepair {
+                Text("This device was paired before synchronization existed (or its stored credential is damaged). Pair again with a fresh token to enable sync — your on-device history is untouched.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
 
             TextField("Server URL", text: $model.serverURLDraft)
@@ -224,7 +238,7 @@ struct ContentView: View {
             if let message = model.pairingMessage {
                 Text(message).font(.caption)
             }
-            if model.isPaired {
+            if model.isPaired || model.pairedNeedsRepair {
                 Button("Remove credential from this device", role: .destructive) {
                     model.removeStoredCredential()
                 }
@@ -232,12 +246,72 @@ struct ContentView: View {
             Text("In Recuerdos Settings, create a pairing token (valid 10 minutes, single use) and paste it here. You'll need to pair again after reinstalling the app, removing the credential, or revoking it on the server. If an attempt's outcome is uncertain, generate a fresh token instead of reusing the old one.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            Divider()
+            syncStatusSection
         }
         .padding()
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .onAppear { model.refreshPairingStatus() }
+    }
+
+    private var pairingStateText: String {
+        if model.isPaired { return "Paired" }
+        return model.pairedNeedsRepair ? "Reconnect required" : "Not paired"
+    }
+
+    /// Counts and attention states from the durable outbox. No
+    /// payload values, owner-scope identifiers, or credentials are
+    /// ever shown here.
+    @ViewBuilder
+    private var syncStatusSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Sync status").font(.subheadline.weight(.semibold))
+            if model.isSyncRunning {
+                ProgressView("Syncing…")
+            }
+            if let lastSynced = model.lastSyncedDate {
+                syncRow("Last synced", lastSynced.formatted(date: .abbreviated, time: .shortened))
+            } else {
+                syncRow("Last synced", "not yet on this device")
+            }
+            syncRow("Waiting to upload", "\(model.waitingSyncCount)")
+            if model.retryingSyncCount > 0 {
+                syncRow("Retrying (scheduled)", "\(model.retryingSyncCount)")
+            }
+            if model.parkedSyncCount > 0 {
+                syncRow("Needs attention", "\(model.parkedSyncCount)")
+            }
+            if model.isAuthenticationPaused {
+                Text("Sync paused — re-pairing required. Queued weigh-ins are retained on this device.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if model.hasOwnerScopeMismatch {
+                Text("Some queued weigh-ins belong to a different Recuerdos account and will not be sent. Discard them from History below to clear them.")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if let message = model.syncMessage {
+                Text(message).font(.caption).foregroundStyle(.orange)
+            }
+            Button("Retry now") {
+                model.retrySyncNow()
+            }
+            .buttonStyle(.bordered)
+            .disabled(model.isSyncRunning || !model.isPaired)
+            Text("New weigh-ins are saved on this device first, then upload automatically when a connection is available. Uploads happen while the app is used or reopened — saving locally works offline either way.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func syncRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Text(value).font(.caption)
+        }
     }
 
     /// Shown only while the on-disk history is unreadable. The original file
@@ -319,13 +393,24 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(model.measurements) { measurement in
-                    HStack {
+                    let status = model.syncStatus(for: measurement)
+                    HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(measurement.date, style: .date)
                                 .font(.subheadline)
                             Text(measurement.date, style: .time)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                            Text(status.displayText)
+                                .font(.caption2)
+                                .foregroundStyle(syncStatusColor(status))
+                            if status.isParked {
+                                Button("Discard from upload", role: .destructive) {
+                                    discardUploadCandidate = measurement
+                                }
+                                .font(.caption2)
+                                .buttonStyle(.borderless)
+                            }
                         }
                         Spacer()
                         if let bodyFat = measurement.composition?.bodyFatPercent {
@@ -335,12 +420,21 @@ struct ContentView: View {
                         }
                         Text(model.displayUnit.format(measurement.weightKg))
                             .font(.headline)
-                        Button(role: .destructive) {
-                            model.deleteMeasurement(measurement)
-                        } label: {
-                            Image(systemName: "trash")
+                        if status == .synced {
+                            // Synced rows are preserved locally (see
+                            // AppModel.deleteMeasurement): deleting
+                            // here must never imply server deletion.
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                                .accessibilityLabel("Synced to Recuerdos")
+                        } else {
+                            Button(role: .destructive) {
+                                model.deleteMeasurement(measurement)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
                         }
-                        .buttonStyle(.borderless)
                     }
                     .padding(.vertical, 2)
                 }
@@ -350,6 +444,33 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .confirmationDialog(
+            "Discard this upload?",
+            isPresented: Binding(
+                get: { discardUploadCandidate != nil },
+                set: { if !$0 { discardUploadCandidate = nil } }
+            ),
+            presenting: discardUploadCandidate
+        ) { measurement in
+            Button("Discard from upload", role: .destructive) {
+                model.discardFromUpload(measurement)
+                discardUploadCandidate = nil
+            }
+            Button("Cancel", role: .cancel) { discardUploadCandidate = nil }
+        } message: { _ in
+            Text("The weigh-in stays saved on this device and will never be sent to Recuerdos. This can't be undone.")
+        }
+    }
+
+    private func syncStatusColor(_ status: MeasurementSyncStatus) -> Color {
+        switch status {
+        case .synced:
+            return .green
+        case .parked, .authenticationPaused:
+            return .orange
+        default:
+            return .secondary
+        }
     }
 
     private var debugCard: some View {
@@ -402,6 +523,13 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private extension MeasurementSyncStatus {
+    var isParked: Bool {
+        if case .parked = self { return true }
+        return false
     }
 }
 #endif
