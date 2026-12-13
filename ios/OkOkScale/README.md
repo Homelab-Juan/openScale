@@ -63,9 +63,11 @@ the one verified to build):
 Unit tests (parser + composition math, pure Swift, no hardware):
 
 ```sh
-swift test   # 42 tests: Kotlin test vectors incl. a real BENBO capture,
-             # synthetic V20/V11/VF0 frames, OkOkV2Lib cross-checks, and
-             # MeasurementHistoryStore migration/corruption/atomicity tests
+swift test   # 107 tests: Kotlin test vectors incl. a real BENBO capture,
+             # synthetic V20/V11/VF0 frames, OkOkV2Lib cross-checks,
+             # MeasurementHistoryStore migration/corruption/atomicity tests,
+             # finalization-latch/capture/payload (GV mirror) tests, and
+             # device-slot/pairing/Keychain-protocol tests
 ```
 
 App sources are wrapped in `#if canImport(SwiftUI)` so the package also
@@ -104,6 +106,21 @@ master, declared via `iconPath:` in `xtool.yml`) plus the sized renditions
 in `Resources/`, copied to the bundle root via the `resources:` list and
 declared through `CFBundleIcons` in `Info.plist`. The artwork is composited
 from openScale's upstream `fastlane/.../icon.png` (same GPL project).
+
+## Recuerdos capture & pairing (M10.7)
+
+New weigh-ins are finalized exactly once per scan session and frozen
+with immutable capture metadata (profile snapshot with
+configured-vs-fabricated status, opaque device slot, frame-reported
+source unit, millisecond UTC/local/timezone/offset timestamps). A
+pure builder turns each capture into the contract payload
+Recuerdos expects (11 presence-explicit values with provenance
+stamps); legacy history records carry no capture and stay
+`unknown_legacy` forever. The Recuerdos card lets you save the
+server URL and pair by pasting a one-time token from Recuerdos
+Settings — the issued device credential is stored in iOS Keychain
+only. **Nothing uploads yet**: the durable outbox/sync is the next
+milestone (M10.8).
 
 ## Known limitations / TODO
 

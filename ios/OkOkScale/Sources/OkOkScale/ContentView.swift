@@ -7,6 +7,9 @@ struct ContentView: View {
     @State private var showDebug = false
     @State private var showRestoreConfirmation = false
     @State private var showDiscardConfirmation = false
+    /// Transient: never persisted, cleared after pairing attempts
+    /// whose token may have been consumed.
+    @State private var pairingToken = ""
 
     var body: some View {
         NavigationStack {
@@ -15,6 +18,7 @@ struct ContentView: View {
                     statusCard
                     readingCard
                     profileCard
+                    recuerdosCard
                     historyErrorCard
                     historyCard
                     debugCard
@@ -171,6 +175,68 @@ struct ContentView: View {
         .padding()
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// Recuerdos server configuration + manual pairing (M10.7
+    /// Slice F). The pairing token is pasted from Recuerdos
+    /// Settings, exchanged once, and never stored; the issued
+    /// credential lives in Keychain. No measurements upload yet —
+    /// the durable outbox arrives in a later milestone.
+    private var recuerdosCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Recuerdos sync").font(.headline)
+                Spacer()
+                Label(model.isPaired ? "Paired" : "Not paired",
+                      systemImage: model.isPaired ? "checkmark.circle.fill" : "circle")
+                    .font(.caption)
+                    .foregroundStyle(model.isPaired ? Color.green : Color.secondary)
+            }
+
+            TextField("Server URL", text: $model.serverURLDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            if let saveError = model.serverURLSaveErrorMessage {
+                Text(saveError).font(.caption).foregroundStyle(.orange)
+            }
+            Button("Save server URL") { model.saveServerURL() }
+                .buttonStyle(.bordered)
+
+            Divider()
+
+            SecureField("Pairing token", text: $pairingToken)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if model.pairingInProgress {
+                ProgressView("Pairing…")
+            }
+            Button("Pair this device") {
+                Task {
+                    let outcome = await model.pair(token: pairingToken)
+                    if outcome != .tokenKept { pairingToken = "" }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.pairingInProgress
+                || pairingToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if let message = model.pairingMessage {
+                Text(message).font(.caption)
+            }
+            if model.isPaired {
+                Button("Remove credential from this device", role: .destructive) {
+                    model.removeStoredCredential()
+                }
+            }
+            Text("In Recuerdos Settings, create a pairing token (valid 10 minutes, single use) and paste it here. You'll need to pair again after reinstalling the app, removing the credential, or revoking it on the server. If an attempt's outcome is uncertain, generate a fresh token instead of reusing the old one.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onAppear { model.refreshPairingStatus() }
     }
 
     /// Shown only while the on-disk history is unreadable. The original file

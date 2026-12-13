@@ -9,6 +9,15 @@ enum FinalizedCommitError: Error {
     case historyBlocked
 }
 
+/// Whether the pairing UI should clear its token field after an
+/// attempt: discarded when the token may have been consumed,
+/// kept only on definitive server rejections.
+enum PairingAttemptOutcome {
+    case paired
+    case tokenKept
+    case tokenDiscarded
+}
+
 enum DisplayUnit: String, CaseIterable, Codable {
     case kg
     case lb
@@ -91,6 +100,29 @@ final class AppModel: ObservableObject {
         guard let self else { throw FinalizedCommitError.historyBlocked }
         try self.persistFinalized(measurement)
     })
+
+    // MARK: Recuerdos pairing (Slice F)
+
+    private let deviceSlotStore = UserDefaultsDeviceSlotStore()
+    /// Opaque slot minted/loaded once at launch; the same string is
+    /// enrolled at pairing and stamped into every new capture.
+    private let deviceSlot: String
+    private let credentialStore: DeviceCredentialStore = KeychainCredentialStore()
+    private lazy var pairingClient = PairingClient(
+        transport: URLSessionTransport(),
+        slotStore: deviceSlotStore,
+        credentialStore: credentialStore
+    )
+
+    /// Normalized persisted Recuerdos base URL, nil until saved.
+    @Published private(set) var savedServerURLString: String?
+    /// Editable draft bound to the settings field.
+    @Published var serverURLDraft = ""
+    @Published private(set) var serverURLSaveErrorMessage: String?
+    /// Paired state is purely local: a credential exists in Keychain.
+    @Published private(set) var isPaired = false
+    @Published private(set) var pairingInProgress = false
+    @Published private(set) var pairingMessage: String?
     /// Whether the profile in use was ever explicitly configured by
     /// the user (persisted flag or inferred once at launch from a
     /// pre-flag valid profile). Drives snapshot `profileConfigStatus`;
@@ -101,6 +133,7 @@ final class AppModel: ObservableObject {
     private static let profileKey = "profile"
     private static let profileConfiguredKey = "profileConfigured"
     private static let unitKey = "displayUnit"
+    private static let serverURLKey = "recuerdosBaseURL"
     private static let blockedHistoryMessage =
         "Saved history is unreadable and was left unchanged. New weigh-ins won't be saved until you recover it above — the original file is preserved."
     private static let genericHistoryErrorMessage =
@@ -124,6 +157,15 @@ final class AppModel: ObservableObject {
         if classification.shouldPersistConfiguredFlag {
             UserDefaults.standard.set(true, forKey: Self.profileConfiguredKey)
         }
+        deviceSlot = deviceSlotStore.loadOrCreate()
+        if let storedServerURL = UserDefaults.standard.string(forKey: Self.serverURLKey),
+           let validated = RecuerdosServerURL.validatedBaseURL(from: storedServerURL) {
+            savedServerURLString = validated.absoluteString
+            serverURLDraft = validated.absoluteString
+        } else {
+            serverURLDraft = UserDefaults.standard.string(forKey: Self.serverURLKey) ?? ""
+        }
+        isPaired = credentialStore.hasCredential()
         if let raw = UserDefaults.standard.string(forKey: Self.unitKey),
            let unit = DisplayUnit(rawValue: raw) {
             displayUnit = unit
@@ -235,7 +277,7 @@ final class AppModel: ObservableObject {
             unitPreferencesReported: ProfileProvenance.unitPreferencesReported(
                 fromPersistedRawValue: UserDefaults.standard.string(forKey: Self.unitKey)
             ),
-            deviceSlot: nil
+            deviceSlot: deviceSlot
         )
     }
 
@@ -385,6 +427,63 @@ final class AppModel: ObservableObject {
     var liveComposition: OkOkComposition? {
         guard let liveReading else { return nil }
         return OkOkComposition.compute(reading: liveReading, profile: profile)
+    }
+
+    // MARK: - Recuerdos server configuration & pairing
+
+    /// Validate and persist the non-secret base URL. Invalid input
+    /// keeps the previously saved URL untouched.
+    func saveServerURL() {
+        guard let validated = RecuerdosServerURL.validatedBaseURL(from: serverURLDraft) else {
+            serverURLSaveErrorMessage = "Enter a valid server URL: https://your-recuerdos-host (http://localhost:port works for local development)."
+            return
+        }
+        UserDefaults.standard.set(validated.absoluteString, forKey: Self.serverURLKey)
+        savedServerURLString = validated.absoluteString
+        serverURLDraft = validated.absoluteString
+        serverURLSaveErrorMessage = nil
+    }
+
+    func refreshPairingStatus() {
+        isPaired = credentialStore.hasCredential()
+    }
+
+    /// Exchange a pasted one-time pairing token for a device
+    /// credential. Single attempt, never retried blindly; the token
+    /// itself is never persisted. The previous credential is
+    /// replaced only after the new one is safely stored.
+    func pair(token: String) async -> PairingAttemptOutcome {
+        guard !pairingInProgress else { return .tokenKept }
+        guard let savedServerURLString, let baseURL = URL(string: savedServerURLString) else {
+            pairingMessage = "Save a valid Recuerdos server URL first."
+            return .tokenKept
+        }
+        pairingInProgress = true
+        pairingMessage = nil
+        defer { pairingInProgress = false }
+        do {
+            try await pairingClient.exchange(baseURL: baseURL, pairingToken: token)
+            refreshPairingStatus()
+            pairingMessage = "Paired with Recuerdos. Measurements will sync in a later update."
+            return .tokenDiscarded
+        } catch let error as PairingError {
+            pairingMessage = error.userMessage
+            refreshPairingStatus()
+            return error.shouldDiscardPairingToken ? .tokenDiscarded : .tokenKept
+        } catch {
+            pairingMessage = PairingError.ambiguousOutcome.userMessage
+            refreshPairingStatus()
+            return .tokenDiscarded
+        }
+    }
+
+    /// Remove the local credential only. The server-side credential
+    /// stays active until revoked in Recuerdos; pairing again (with
+    /// a fresh token) replaces it there atomically.
+    func removeStoredCredential() {
+        try? credentialStore.deleteCredential()
+        refreshPairingStatus()
+        pairingMessage = "Credential removed from this device. To reconnect, generate a fresh pairing token in Recuerdos Settings and pair again."
     }
 
     // MARK: - Persistence

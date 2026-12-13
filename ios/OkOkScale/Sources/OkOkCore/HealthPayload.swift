@@ -319,7 +319,7 @@ public enum HealthPayloadBuilder {
         let impedanceEntry: HealthMetricValuePayload
         if unsupportedVariant {
             impedanceEntry = nonReported(kind: "impedance", presence: "unsupported", stamps: stampedNonReported)
-        } else if let impedance, impedanceIsSentinel {
+        } else if impedance != nil, impedanceIsSentinel {
             impedanceEntry = nonReported(kind: "impedance", presence: "sentinel_missing", stamps: stampedNonReported)
         } else if let impedance {
             impedanceEntry = HealthMetricValuePayload(
