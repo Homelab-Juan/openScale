@@ -70,5 +70,14 @@ final class KeychainCredentialStore: DeviceCredentialStore, @unchecked Sendable 
             throw KeychainFailure.failed
         }
     }
+
+    /// Existence-only query: never materializes the credential.
+    func hasCredential() -> Bool {
+        var query = baseQuery
+        query[kSecReturnAttributes] = true
+        query[kSecMatchLimit] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        return SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess
+    }
 }
 #endif

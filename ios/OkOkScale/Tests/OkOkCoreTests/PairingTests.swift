@@ -12,8 +12,17 @@ final class PairingTests: XCTestCase {
 
     private let slot = "3F2A1B0C-9D8E-4F5A-9B8C-7D6E5F4A3B2C"
     private let token = "hpair_" + String(repeating: "a", count: 43)
-    private let credential = "hdev_" + String(repeating: "b", count: 43)
-    private let oldCredential = "hdev_" + String(repeating: "c", count: 43)
+    private let credential = PairingTests.canonicalCredential(0x62)
+    private let oldCredential = PairingTests.canonicalCredential(0x63)
+
+    /// Server-format credential: `hdev_` + RawURLEncoding(32 bytes).
+    static func canonicalCredential(_ byte: UInt8) -> String {
+        var encoded = Data(repeating: byte, count: 32).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+        while encoded.hasSuffix("=") { encoded.removeLast() }
+        return "hdev_" + encoded
+    }
 
     // MARK: - Device slot
 
@@ -100,9 +109,14 @@ final class PairingTests: XCTestCase {
         let https = URL(string: "https://example.com/api")!
         let http = URL(string: "http://example.com/api")!
         let httpsOther = URL(string: "https://other.example.com/api")!
+        let httpsSameHost = URL(string: "https://example.com/other")!
         XCTAssertTrue(URLSessionTransport.isDowngradeRedirect(from: https, to: http))
         XCTAssertFalse(URLSessionTransport.isDowngradeRedirect(from: https, to: httpsOther))
         XCTAssertFalse(URLSessionTransport.isDowngradeRedirect(from: http, to: http))
+        // Cross-host hops are blocked outright (token-bearing body).
+        XCTAssertTrue(URLSessionTransport.isBlockedRedirect(from: https, to: httpsOther))
+        XCTAssertTrue(URLSessionTransport.isBlockedRedirect(from: https, to: http))
+        XCTAssertFalse(URLSessionTransport.isBlockedRedirect(from: https, to: httpsSameHost))
     }
 
     // MARK: - Credential store (fake-backed semantics)
@@ -310,6 +324,39 @@ final class PairingTests: XCTestCase {
         }
         XCTAssertEqual(try? credentials.loadCredential(), oldCredential,
                        "old credential must survive until a replacement is safely stored")
+    }
+
+    func testExchangeNonCanonicalCredentialRejected() async {
+        // 43-char payload whose final char carries nonzero padding
+        // bits: charset-valid but not canonical RawURLEncoding.
+        let bad = "hdev_" + String(repeating: "a", count: 42) + "b"
+        let credentials = InMemoryDeviceCredentialStore(stored: oldCredential)
+        let transport = FakeTransport { _ in (Data("{\"credential\":\"\(bad)\"}".utf8), self.httpResponse(status: 201)) }
+        let client = makeClient(transport: transport, credentials: credentials)
+        do {
+            try await client.exchange(baseURL: baseURL, pairingToken: token)
+            XCTFail("must throw")
+        } catch let error as PairingError {
+            XCTAssertEqual(error, .malformedResponse)
+        } catch {
+            XCTFail("unexpected error \(error)")
+        }
+        XCTAssertEqual(try? credentials.loadCredential(), oldCredential)
+    }
+
+    func testExchangeInvalidServerURLMakesNoRequest() async {
+        let transport = FakeTransport { _ in (Data(), self.httpResponse(status: 201)) }
+        let client = makeClient(transport: transport, credentials: InMemoryDeviceCredentialStore())
+        do {
+            try await client.exchange(baseURL: URL(string: "http://example.com")!, pairingToken: token)
+            XCTFail("must throw")
+        } catch let error as PairingError {
+            XCTAssertEqual(error, .invalidServerURL)
+            XCTAssertFalse(error.shouldDiscardPairingToken)
+        } catch {
+            XCTFail("unexpected error \(error)")
+        }
+        XCTAssertEqual(transport.requests.count, 0)
     }
 
     func testExchangeEmptyTokenMakesNoRequest() async {

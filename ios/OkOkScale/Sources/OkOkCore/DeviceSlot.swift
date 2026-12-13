@@ -49,6 +49,9 @@ public final class UserDefaultsDeviceSlotStore: DeviceSlotStore, @unchecked Send
         }
         let minted = UUID().uuidString
         defaults.set(minted, forKey: key)
+        // Flush promptly: losing a just-minted slot to a crash
+        // window would orphan captures made under it.
+        defaults.synchronize()
         return minted
     }
 

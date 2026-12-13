@@ -305,6 +305,72 @@ final class HealthPayloadTests: XCTestCase {
         }
     }
 
+    // MARK: - Fail-closed verbatim/incomplete shapes (review M1)
+
+    func testBuilderFailClosedForVerbatimSnapshotFields() {
+        XCTAssertThrowsError(try HealthPayloadBuilder.build(
+            measurement: stampedMeasurement(snapshot: snapshot(age: -1)))) { error in
+            XCTAssertEqual(error as? HealthPayloadError, .invalidAgeYears)
+        }
+        XCTAssertThrowsError(try HealthPayloadBuilder.build(
+            measurement: stampedMeasurement(snapshot: snapshot(heightCm: 0.00001)))) { error in
+            XCTAssertEqual(error as? HealthPayloadError, .invalidHeightValue)
+        }
+        XCTAssertThrowsError(try HealthPayloadBuilder.build(
+            measurement: stampedMeasurement(snapshot: snapshot(heightCm: -5)))) { error in
+            XCTAssertEqual(error as? HealthPayloadError, .invalidHeightValue)
+        }
+        let badSex = HealthProfileSnapshot(
+            ageYears: 41, sexCategory: "unknown", sexEncoding: "bool_isMale_v1",
+            heightValue: "167.0", heightUnit: "cm", profileConfigStatus: .userConfigured)
+        XCTAssertThrowsError(try HealthPayloadBuilder.build(
+            measurement: stampedMeasurement(snapshot: badSex))) { error in
+            XCTAssertEqual(error as? HealthPayloadError, .invalidProfileSnapshot)
+        }
+    }
+
+    func testBuilderFailClosedForIncompleteStampedShapes() {
+        let partial = stampedMeasurement(composition: OkOkComposition(
+            waterPercent: 56.5, musclePercent: 44.5, visceralFat: 6.5,
+            lbmKg: 57.5, boneKg: 2.5, bmrKcal: 1696, proteinPercent: 21.5, metabolicAge: 23))
+        XCTAssertThrowsError(try HealthPayloadBuilder.build(measurement: partial)) { error in
+            XCTAssertEqual(error as? HealthPayloadError, .incompleteStampedValue(kind: "body_fat_percent"))
+        }
+        let noImpedance = stampedMeasurement(impedance: nil, composition: nil)
+        XCTAssertThrowsError(try HealthPayloadBuilder.build(measurement: noImpedance)) { error in
+            XCTAssertEqual(error as? HealthPayloadError, .incompleteStampedValue(kind: "impedance"))
+        }
+        let legacyNegativeAge = OkOkMeasurement(
+            id: eventID, date: utcDate(0, 0),
+            reading: OkOkReading(variant: .c0, companyID: 0x4AC0, weightKg: 70.5, impedanceOhm: 450, isFinal: true),
+            composition: OkOkComposition(metabolicAge: -5))
+        XCTAssertThrowsError(try HealthPayloadBuilder.build(measurement: legacyNegativeAge)) { error in
+            XCTAssertEqual(error as? HealthPayloadError, .negativeValue(kind: "metabolic_age"))
+        }
+    }
+
+    func testBuilderFailClosedForTimestampFields() {
+        func mutated(_ mutate: (inout HealthCaptureMetadata) -> Void) -> OkOkMeasurement {
+            var measurement = stampedMeasurement()
+            var capture = measurement.capture!
+            mutate(&capture)
+            measurement.capture = capture
+            return measurement
+        }
+        let cases: [(String, (inout HealthCaptureMetadata) -> Void)] = [
+            ("local with Z suffix", { $0.measuredLocal = "2026-01-15T08:30:00.123Z" }),
+            ("offset out of range", { $0.measuredOffsetSeconds = 99999 }),
+            ("instant month 13", { $0.measuredInstant = "2026-13-15T07:30:00.123Z" }),
+            ("abbreviated timezone", { $0.measuredTimezone = "EST" }),
+            ("local without millis", { $0.measuredLocal = "2026-01-15 08:30:00" }),
+        ]
+        for (name, mutate) in cases {
+            XCTAssertThrowsError(try HealthPayloadBuilder.build(measurement: mutated(mutate)), name) { error in
+                XCTAssertEqual(error as? HealthPayloadError, .invalidTimestampFields, name)
+            }
+        }
+    }
+
     func testBuilderDecimalFormattingPins() throws {
         // Measured Swift grammar (R-2): integral floats keep ".0".
         XCTAssertEqual(try HealthPayloadBuilder.decimalString(70, kind: "weight"), "70.0")

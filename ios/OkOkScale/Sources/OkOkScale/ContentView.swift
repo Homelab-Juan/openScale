@@ -208,6 +208,7 @@ struct ContentView: View {
             SecureField("Pairing token", text: $pairingToken)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .disabled(model.pairingInProgress)
             if model.pairingInProgress {
                 ProgressView("Pairing…")
             }

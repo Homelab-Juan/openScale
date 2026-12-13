@@ -91,11 +91,17 @@ extension BleScanner: CBCentralManagerDelegate {
             || companyID == 0x20CA || companyID == 0x11CA || companyID == 0xF0FF
         if looksLikeOkOk {
             let payload = manufacturerData.dropFirst(2)
+            // The C0 payload embeds the scale MAC (bytes 7..<13):
+            // mask it even in this local-only debug log.
+            var logBytes = [UInt8](payload)
+            if reading?.variant == .c0, logBytes.count >= 13 {
+                for index in 7..<13 { logBytes[index] = 0 }
+            }
             let entry = AdvertisementLogEntry(
                 date: Date(),
                 deviceName: advertisementData[CBAdvertisementDataLocalNameKey] as? String,
                 companyID: companyID,
-                payloadHex: payload.map { String(format: "%02X", $0) }.joined(),
+                payloadHex: logBytes.map { String(format: "%02X", $0) }.joined(),
                 variant: reading?.variant,
                 weightKg: reading?.weightKg,
                 isFinal: reading?.isFinal ?? false

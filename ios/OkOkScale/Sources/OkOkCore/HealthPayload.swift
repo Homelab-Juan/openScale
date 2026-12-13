@@ -36,6 +36,14 @@ public enum HealthPayloadError: Error, Equatable, Sendable {
     case exponentDecimal(kind: String)
     /// Percent kinds are hard-bounded to the 0–100 scale domain.
     case percentOutOfRange(kind: String)
+    case invalidAgeYears
+    case invalidHeightValue
+    case invalidProfileSnapshot
+    case invalidTimestampFields
+    /// The stamped presence matrix demands a reported/sentinel/
+    /// unsupported cell that the capture cannot evidence; emitting
+    /// `missing` would only earn a permanent server 422. Park locally.
+    case incompleteStampedValue(kind: String)
 }
 
 /// One `values[]` entry. `value`/`unit` are explicit nulls unless
@@ -296,6 +304,19 @@ public enum HealthPayloadBuilder {
         guard snapshot.profileConfigStatus != .unknownLegacy else {
             throw HealthPayloadError.unstampableProfileStatus
         }
+        // Verbatim fields are validated fail-closed: the server
+        // hard-rejects these shapes, so park locally instead of
+        // constructing a payload that can only earn a 422.
+        guard snapshot.ageYears >= 0 else { throw HealthPayloadError.invalidAgeYears }
+        guard Self.passesServerDecimalGrammar(snapshot.heightValue),
+              !Self.isNegativeNonzeroDecimal(snapshot.heightValue),
+              !snapshot.heightUnit.isEmpty
+        else { throw HealthPayloadError.invalidHeightValue }
+        guard snapshot.sexCategory == HealthProfileSnapshot.sexMale
+                || snapshot.sexCategory == HealthProfileSnapshot.sexFemale,
+              snapshot.sexEncoding == HealthProfileSnapshot.sexEncodingBoolIsMaleV1
+        else { throw HealthPayloadError.invalidProfileSnapshot }
+        try Self.validateCaptureTimestamps(capture)
 
         let variant = measurement.variant
         let unsupportedVariant = variant == "OKOK V11" || variant == "OKOK VF0"
@@ -333,17 +354,18 @@ public enum HealthPayloadBuilder {
             )
         } else {
             // Not producible by the parser (V20/C0 always carry a
-            // value); evidenced absence is missing, never unsupported.
-            impedanceEntry = nonReported(kind: "impedance", presence: "missing", stamps: stampedNonReported)
+            // value), and the stamped matrix rejects `missing`
+            // impedance outright — park instead of emitting it.
+            throw HealthPayloadError.incompleteStampedValue(kind: "impedance")
         }
         values.append(impedanceEntry)
 
         let composition = measurement.composition
         let age = snapshot.ageYears
-        func compositionPresence(kind: String) -> String {
+        func compositionPresence(kind: String) throws -> String {
             if unsupportedVariant { return "unsupported" }
             if impedanceIsSentinel { return "missing" }
-            if impedance == nil { return "missing" }
+            // impedance == nil already threw above.
             if age <= 5 { return "missing" }
             if age <= 17 {
                 switch kind {
@@ -352,10 +374,16 @@ public enum HealthPayloadBuilder {
                 case "metabolic_age":
                     return "missing" // pub. gate filters it out
                 default:
-                    return compositionFloat(kind, composition) != nil ? "reported" : "missing"
+                    guard compositionFloat(kind, composition) != nil else {
+                        throw HealthPayloadError.incompleteStampedValue(kind: kind)
+                    }
+                    return "reported"
                 }
             }
-            return compositionValuePresent(kind, composition) ? "reported" : "missing"
+            guard compositionValuePresent(kind, composition) else {
+                throw HealthPayloadError.incompleteStampedValue(kind: kind)
+            }
+            return "reported"
         }
 
         let compositionKinds: [(kind: String, unit: String?, isPercent: Bool)] = [
@@ -369,7 +397,7 @@ public enum HealthPayloadBuilder {
             ("visceral_fat_index", nil, false),
         ]
         for spec in compositionKinds {
-            let presence = compositionPresence(kind: spec.kind)
+            let presence = try compositionPresence(kind: spec.kind)
             if presence == "reported" {
                 let floatValue = compositionFloat(spec.kind, composition)!
                 values.append(HealthMetricValuePayload(
@@ -386,8 +414,11 @@ public enum HealthPayloadBuilder {
             }
         }
 
-        let metabolicPresence = compositionPresence(kind: "metabolic_age")
+        let metabolicPresence = try compositionPresence(kind: "metabolic_age")
         if metabolicPresence == "reported" {
+            guard composition!.metabolicAge! >= 0 else {
+                throw HealthPayloadError.negativeValue(kind: "metabolic_age")
+            }
             values.append(HealthMetricValuePayload(
                 kind: "metabolic_age",
                 presenceStatus: "reported",
@@ -515,6 +546,9 @@ public enum HealthPayloadBuilder {
             metabolicPresence = composition?.metabolicAge != nil ? "reported" : "missing"
         }
         if metabolicPresence == "reported" {
+            guard composition!.metabolicAge! >= 0 else {
+                throw HealthPayloadError.negativeValue(kind: "metabolic_age")
+            }
             values.append(HealthMetricValuePayload(
                 kind: "metabolic_age",
                 presenceStatus: "reported",
@@ -551,6 +585,37 @@ public enum HealthPayloadBuilder {
     }
 
     // MARK: - Helpers
+
+    /// Mirrors the server decimal grammar (normalize.go): optional
+    /// `-`, digits, optional `.` + digits. No exponent/inf/nan.
+    static func passesServerDecimalGrammar(_ text: String) -> Bool {
+        var rest = Substring(text)
+        if rest.hasPrefix("-") { rest = rest.dropFirst() }
+        guard !rest.isEmpty else { return false }
+        let parts = rest.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        func allDigits(_ part: Substring) -> Bool {
+            !part.isEmpty && part.allSatisfy { $0 >= "0" && $0 <= "9" }
+        }
+        guard allDigits(parts[0]) else { return false }
+        return parts.count == 1 || allDigits(parts[1])
+    }
+
+    static func isNegativeNonzeroDecimal(_ text: String) -> Bool {
+        text.hasPrefix("-") && text.dropFirst().contains { $0 >= "1" && $0 <= "9" }
+    }
+
+    private static func validateCaptureTimestamps(_ capture: HealthCaptureMetadata) throws {
+        guard MeasuredTimeFields.parsesAsInstant(capture.measuredInstant),
+              MeasuredTimeFields.parsesAsLocal(capture.measuredLocal),
+              (-43200...50400).contains(capture.measuredOffsetSeconds)
+        else { throw HealthPayloadError.invalidTimestampFields }
+        if let timezone = capture.measuredTimezone {
+            guard timezone == "UTC" || timezone.contains("/") else {
+                throw HealthPayloadError.invalidTimestampFields
+            }
+        }
+    }
 
     private static func nonReported(kind: String, presence: String, stamps: Stamps) -> HealthMetricValuePayload {
         HealthMetricValuePayload(

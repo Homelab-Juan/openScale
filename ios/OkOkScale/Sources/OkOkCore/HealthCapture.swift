@@ -176,6 +176,16 @@ public struct MeasuredTimeFields: Equatable, Sendable {
         return formatter
     }
 
+    /// Calendar-validity checks mirroring the server parsers, for
+    /// fail-closed payload validation of captured strings.
+    static func parsesAsInstant(_ text: String) -> Bool {
+        formatter(pattern: instantPattern, timeZone: TimeZone(secondsFromGMT: 0)!).date(from: text) != nil
+    }
+
+    static func parsesAsLocal(_ text: String) -> Bool {
+        formatter(pattern: localPattern, timeZone: TimeZone(secondsFromGMT: 0)!).date(from: text) != nil
+    }
+
     public static func capture(from date: Date, timeZone: TimeZone) -> MeasuredTimeFields {
         let gmt = TimeZone(secondsFromGMT: 0)!
         let instant = formatter(pattern: instantPattern, timeZone: gmt).string(from: date)
@@ -237,6 +247,9 @@ public enum ProfileProvenance {
     }
 
     public static func classify(profileData: Data?, configuredFlag: Bool?) -> Classification {
+        // A decodable blob is evidence of configuration regardless
+        // of the flag: no writer persists `false`, so the flag only
+        // ever confirms (or migrates) that evidence.
         let decoded = profileData.flatMap { try? JSONDecoder().decode(ScaleProfile.self, from: $0) }
         if let decoded {
             return Classification(

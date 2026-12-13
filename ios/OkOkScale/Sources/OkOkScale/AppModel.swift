@@ -96,9 +96,15 @@ final class AppModel: ObservableObject {
     private let measurementStore: MeasurementHistoryStore
     /// Lazy: its commit closure captures `self`, which is not fully
     /// initialized while `init` is still wiring scanner callbacks.
+    /// The closure runs on the main queue (BLE delegate + AppModel
+    /// are main-serialized); `assumeIsolated` makes that contract
+    /// explicit and Swift 6-mode safe — off-main invocation traps
+    /// instead of racing published state.
     private lazy var finalizer: MeasurementFinalizer = MeasurementFinalizer(commit: { [weak self] measurement in
         guard let self else { throw FinalizedCommitError.historyBlocked }
-        try self.persistFinalized(measurement)
+        try MainActor.assumeIsolated {
+            try self.persistFinalized(measurement)
+        }
     })
 
     // MARK: Recuerdos pairing (Slice F)
@@ -249,8 +255,10 @@ final class AppModel: ObservableObject {
     }
 
     private func handle(reading: OkOkReading, generation: Int) {
-        liveReading = reading
+        // Stale callbacks (previous session / after stop) touch
+        // neither the live readout nor finalization.
         guard generation == activeScanGeneration, let session = activeSession else { return }
+        liveReading = reading
         guard reading.isFinal else { return }
 
         // Exactly-once finalization (Slice A): the finalizer mints
@@ -467,6 +475,12 @@ final class AppModel: ObservableObject {
             pairingMessage = "Paired with Recuerdos. Measurements will sync in a later update."
             return .tokenDiscarded
         } catch let error as PairingError {
+            if error == .credentialStorageFailed {
+                // The server exchange already revoked the previous
+                // credential atomically; the locally stored copy is
+                // dead. Remove it so Paired state stays truthful.
+                try? credentialStore.deleteCredential()
+            }
             pairingMessage = error.userMessage
             refreshPairingStatus()
             return error.shouldDiscardPairingToken ? .tokenDiscarded : .tokenKept

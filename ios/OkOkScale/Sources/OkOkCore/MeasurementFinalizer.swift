@@ -40,11 +40,16 @@ public enum FinalizeOutcome: Equatable, Sendable {
 /// Exactly-once measurement finalization per intentional scan
 /// session (M10.7 Slice A).
 ///
-/// The BLE scanner may deliver the scale's final frame repeatedly,
-/// and a scan restarted while the scale still broadcasts must not
-/// mint duplicates. This latch therefore owns the whole finalization
-/// — composition, capture metadata, UUID minting and the persistence
-/// commit — not merely scanner stop:
+/// The BLE scanner may deliver the scale's final frame repeatedly
+/// within one session; those repeats must not mint duplicates. This
+/// latch therefore owns the whole finalization — composition,
+/// capture metadata, UUID minting and the persistence commit — not
+/// merely scanner stop. Semantics are per intentional session (the
+/// mission's definition): an explicit stop/start is a new weigh-in
+/// attempt, and if the scale still broadcasts its settled frame the
+/// new session finalizes it as a new measurement. That cannot
+/// duplicate server-side: an abandoned pending measurement was
+/// never persisted, and only persisted measurements ever upload.
 ///
 /// - `beginSession()` (explicit scan start) resets the latch and
 ///   returns the session token every callback must present. Delayed

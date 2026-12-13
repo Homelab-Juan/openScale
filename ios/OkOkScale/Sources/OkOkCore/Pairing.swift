@@ -55,6 +55,10 @@ public protocol DeviceCredentialStore: Sendable {
     func saveCredential(_ credential: String) throws
     func loadCredential() throws -> String?
     func deleteCredential() throws
+    /// Existence check without materializing the credential.
+    /// Default implementation loads; Keychain overrides it with a
+    /// data-free existence query.
+    func hasCredential() -> Bool
 }
 
 public extension DeviceCredentialStore {
@@ -89,6 +93,12 @@ public final class InMemoryDeviceCredentialStore: DeviceCredentialStore, @unchec
         defer { lock.unlock() }
         stored = nil
     }
+
+    public func hasCredential() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored != nil
+    }
 }
 
 /// Injectable transport so pairing is deterministically testable
@@ -103,9 +113,11 @@ public protocol HTTPTransport: Sendable {
 public struct URLSessionTransport: HTTPTransport {
     public init() {}
 
+    private static let session = URLSession(
+        configuration: .default, delegate: RedirectGuard.delegate, delegateQueue: nil)
+
     public func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let session = URLSession(configuration: .default, delegate: RedirectGuard.delegate, delegateQueue: nil)
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await Self.session.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
@@ -116,6 +128,14 @@ public struct URLSessionTransport: HTTPTransport {
     /// security. Pure and unit-testable.
     public static func isDowngradeRedirect(from: URL, to: URL) -> Bool {
         from.scheme?.lowercased() == "https" && to.scheme?.lowercased() == "http"
+    }
+
+    /// Redirects are refused on downgrade or cross-host hop: the
+    /// exchange POST body carries the one-time pairing token and
+    /// must never be forwarded to another origin.
+    public static func isBlockedRedirect(from: URL, to: URL) -> Bool {
+        isDowngradeRedirect(from: from, to: to)
+            || from.host?.lowercased() != to.host?.lowercased()
     }
 
     private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
@@ -129,7 +149,7 @@ public struct URLSessionTransport: HTTPTransport {
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
             if let original = task.originalRequest?.url, let target = request.url,
-               URLSessionTransport.isDowngradeRedirect(from: original, to: target) {
+               URLSessionTransport.isBlockedRedirect(from: original, to: target) {
                 completionHandler(nil)
             } else {
                 completionHandler(request)
@@ -150,6 +170,7 @@ public enum PairingRejection: Equatable, Sendable {
 /// credential, or response bodies — messages stay safe to log/show.
 public enum PairingError: Error, Equatable, Sendable {
     case emptyPairingToken
+    case invalidServerURL
     case invalidDeviceSlot
     /// The server definitively responded without consuming the
     /// token (exchange consumes only on success).
@@ -174,7 +195,7 @@ public enum PairingError: Error, Equatable, Sendable {
         switch self {
         case .ambiguousOutcome, .malformedResponse, .credentialStorageFailed:
             return true
-        case .emptyPairingToken, .invalidDeviceSlot, .rejected:
+        case .emptyPairingToken, .invalidServerURL, .invalidDeviceSlot, .rejected:
             return false
         }
     }
@@ -183,6 +204,8 @@ public enum PairingError: Error, Equatable, Sendable {
         switch self {
         case .emptyPairingToken:
             return "Paste the pairing token from Recuerdos Settings."
+        case .invalidServerURL:
+            return "Enter a valid Recuerdos server URL (https://…, or http://localhost for development)."
         case .invalidDeviceSlot:
             return "This device's slot is corrupted. Restart the app and try pairing again."
         case .rejected(.unauthorized):
@@ -242,6 +265,11 @@ public final class PairingClient: Sendable {
     }
 
     public func exchange(baseURL: URL, pairingToken rawToken: String) async throws {
+        // Defense in depth: never send the token to a URL the
+        // configuration validator would reject, whoever built it.
+        guard RecuerdosServerURL.validatedBaseURL(from: baseURL.absoluteString) != nil else {
+            throw PairingError.invalidServerURL
+        }
         let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty else { throw PairingError.emptyPairingToken }
 
@@ -292,10 +320,21 @@ public final class PairingClient: Sendable {
     }
 
     /// Server credential format: `hdev_` + 43-char canonical
-    /// RawURLEncoding of 32 random bytes (48 chars total).
+    /// RawURLEncoding of 32 random bytes (48 chars total). Mirrors
+    /// the server's canonical re-encode equality check: non-canonical
+    /// trailing bits or alphabet violations are malformed responses.
     static func isWellFormedCredential(_ credential: String) -> Bool {
         guard credential.hasPrefix("hdev_"), credential.count == 48 else { return false }
-        let payload = credential.dropFirst(5)
-        return payload.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let payload = String(credential.dropFirst(5))
+        guard payload.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) else { return false }
+        var standard = payload.replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        standard += "="
+        guard let data = Data(base64Encoded: standard), data.count == 32 else { return false }
+        let reencoded = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return reencoded == payload
     }
 }

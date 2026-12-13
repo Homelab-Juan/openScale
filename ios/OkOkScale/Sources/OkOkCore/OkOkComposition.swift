@@ -90,7 +90,9 @@ public struct OkOkComposition: Codable, Equatable, Sendable {
 /// optional so legacy records — which have none of those facts —
 /// decode with `nil` and never gain fabricated provenance. The
 /// on-disk envelope schema version is unchanged: absent-key decoding
-/// keeps old files readable and old builds ignore the new key.
+/// keeps old files readable and old builds ignore the new key when
+/// reading (an old build that saves would strip it, honestly
+/// demoting those records to the legacy epoch).
 public struct OkOkMeasurement: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var date: Date
