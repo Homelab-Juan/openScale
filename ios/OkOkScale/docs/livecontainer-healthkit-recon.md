@@ -214,3 +214,67 @@ write; never calls CSR/revoke/addAppId endpoints).
    iLoader install-over; after each, repeat a real weigh-in.
    Seven-day durability is only claimed after the post-refresh
    write succeeds.
+
+## Correction — actual installation chain (supersedes M3/M5 iLoader-for-LC assumptions above)
+
+Owner correction, verified against today's iLoader log and device
+metadata: **iLoader installs SideStore only; SideStore (standalone)
+installs LiveContainer; LiveContainer runs OkOkScale as guest.**
+Consequences:
+
+- Today's 12:55 UTC iLoader install was `SideStore.app`
+  (`PackagePath: "PublicStaging/SideStore.app"`, InstallComplete) —
+  not LiveContainer. The LiveContainer block in the log is a
+  post-install app enumeration. Earlier wording implying iLoader
+  installed/signed LiveContainer today is withdrawn.
+- **SideStore's embedded identity is PJG2K86BF2, evidenced**:
+  the standalone SideStore device-metadata contains
+  `ALTCertificateID: "29961BB9484A58663144303538414D07"` (= PJG2
+  serial), injected by isideload with the matching `.p12`
+  (password = portal machine id). This does **not** by itself prove
+  PJG2 signed the currently installed LiveContainer (LC may predate
+  today's SideStore reinstall, and SideStore's cert can be replaced
+  by `.p12` import). LC's actual signer is whatever serial appears
+  in its provisioning profile's `DeveloperCertificates` — fetched
+  read-only in M2 (`--show-profile` script mode). Candidates:
+  PJG2K86BF2 (current SideStore identity), FKCZYY5UQV (Dec 13
+  identity), WW6R35H734 (xtool; only if imported into SideStore).
+  WW6R35H734 remains untouched either way.
+- **LiveProcess/profile:** still no separate LiveProcess App ID in
+  the portal → SideStore signed extensions with the main profile.
+  The fetched LC profile is authoritative for both entitlements
+  and cert serial; signature-side healthkit absence was already
+  confirmed from device metadata (§ above).
+- **SideStore can never enable HEALTHKIT itself** (SideSign source,
+  cloned): `Feature.init?(entitlement:)` has no healthKit case
+  (returns nil → skipped in `updateFeatures`), and `.healthKit`
+  sits in `paidEntitlements`, not `freeEntitlements`. External
+  capability enablement (M2) therefore remains necessary.
+- **But SideStore re-sign WILL preserve it once enabled**:
+  SideSign `CodeSignerAPI.prepare` signs with
+  `profile.entitlements ∩ original-app.entitlements` (dropping
+  profile keys the original app lacks, except
+  application-identifier/team/get-task-allow). LiveContainer's
+  upstream binary entitlements contain the healthkit trio, so a
+  healthkit-bearing fresh profile survives a SideStore refresh of
+  LC. SideStore’s pipeline fetches profiles fresh on every
+  install/refresh (`FetchProvisioningProfilesOperation` step).
+- **Host refresh = standalone SideStore refreshing LiveContainer**
+  (re-sign + fresh profile, install-over, data preserved).
+  **Guest refresh = embedded SideStore (in LC) refreshing
+  OkOkScale.** iLoader is not used to reinstall LC. Backup before
+  any LC reinstall: export from LC itself first (its backup scheme
+  to Files), per M3.
+- **xtool-as-portal-client investigated**: xtool ships an `XKit`
+  library product with a public token login manager and the
+  generated ds2 client (28k lines). Reusing it from a bespoke
+  SwiftPM client is possible in principle but disproportionate and
+  fragile (main-branch vs installed beta.2 skew, CLI-internal
+  anisette/auth plumbing). Verdict: keep the BariStore-Python
+  client strictly as the portal API client (per owner instruction
+  it does not alter the SideStore workflow); xtool remains the
+  builder for OkOkScale itself.
+- M2 script gained a read-only `--show-profile` mode (capabilities
+  + portal cert serials + fresh profile entitlements/cert SHA-1s)
+  so LC’s actual signer and profile-side healthkit absence are
+  established before any write.
