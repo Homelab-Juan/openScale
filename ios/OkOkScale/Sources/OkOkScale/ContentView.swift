@@ -37,6 +37,7 @@ struct ContentView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         profileCard
+                        appleHealthCard
                         recuerdosCard
                         debugCard
                     }
@@ -203,6 +204,64 @@ struct ContentView: View {
         .padding()
         .background(Color(.secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// Apple Health export (opt-in, write-only). Turning the toggle
+    /// on requests HealthKit write authorization for weight, body
+    /// fat and lean body mass only — nothing is read back. Exports
+    /// happen after a weigh-in is saved on this device; failures
+    /// retry on the next launch/foreground and never affect the
+    /// saved weigh-in or Recuerdos sync below.
+    private var appleHealthCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Apple Health").font(.headline)
+                Spacer()
+                Label(appleHealthStatusText,
+                      systemImage: model.appleHealthShareStatus == .authorized ? "checkmark.circle.fill" : "circle")
+                    .font(.caption)
+                    .foregroundStyle(model.appleHealthShareStatus == .authorized ? Color.green : Color.secondary)
+            }
+            if !model.appleHealthAvailable {
+                Text("Apple Health isn't available on this device, so weigh-ins can't be exported to it. Weigh-ins are still saved on this device.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Toggle("Export weigh-ins to Apple Health", isOn: Binding(
+                    get: { model.appleHealthEnabled },
+                    set: { model.setAppleHealthEnabled($0) }
+                ))
+                .tint(.green)
+                if model.appleHealthShareStatus == .denied {
+                    Text("Write access was denied. You can allow it in the Health app (your profile → Apps → OkOkScale), then turn export on again.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                if let lastExported = model.lastAppleHealthExportDate {
+                    syncRow("Last exported", lastExported.formatted(date: .abbreviated, time: .shortened))
+                }
+                if let message = model.appleHealthMessage {
+                    Text(message).font(.caption).foregroundStyle(.orange)
+                }
+                Text("Writes each new weigh-in to Apple Health with its original time: weight, body-fat percentage (when measured) and lean body mass. Nothing is read back, existing history is not backfilled, and weigh-ins are always saved on this device first. This is separate from Recuerdos sync below.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(.secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onAppear { model.refreshAppleHealthStatus() }
+    }
+
+    private var appleHealthStatusText: String {
+        switch model.appleHealthShareStatus {
+        case .unavailable: return "Not available"
+        case .notDetermined: return "Not enabled"
+        case .authorized: return "Exporting"
+        case .denied: return "Access denied"
+        }
     }
 
     /// Recuerdos server configuration + pairing (M10.7 Slice F)

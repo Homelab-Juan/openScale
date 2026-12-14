@@ -6,6 +6,8 @@
 	<string>OkOkScale uses Bluetooth to find your OKOK scale and read your weight measurements.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>OkOkScale uses Bluetooth to find your OKOK scale and read your weight measurements.</string>
+	<key>NSHealthUpdateUsageDescription</key>
+	<string>OkOkScale saves your weigh-ins (weight and body composition) to Apple Health so they appear alongside your other health data.</string>
 	<key>CFBundleIcons</key>
 	<dict>
 		<key>CFBundlePrimaryIcon</key>

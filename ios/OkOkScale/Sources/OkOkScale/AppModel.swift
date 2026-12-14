@@ -172,6 +172,41 @@ final class AppModel: ObservableObject {
     var isAuthenticationPaused: Bool { syncSnapshot.authenticationPaused }
     var hasOwnerScopeMismatch: Bool { syncSnapshot.hasOwnerScopeMismatch }
 
+    // MARK: Apple Health export (HealthKit writes, opt-in)
+
+    /// One service value; methods create their `HKHealthStore`
+    /// per call (see `AppleHealthService`).
+    private let appleHealthService = AppleHealthService()
+
+    /// User opt-in, persisted. Default off: nothing is exported
+    /// until the user enables it in Settings (which also requests
+    /// write authorization).
+    @Published private(set) var appleHealthEnabled = false
+    /// Last known HealthKit share status (refreshed at launch,
+    /// on foreground, and around authorization/export).
+    @Published private(set) var appleHealthShareStatus: AppleHealthShareStatus = .notDetermined
+    /// Value-free export problems (never measurement values).
+    @Published private(set) var appleHealthMessage: String?
+    /// When the last sample batch was saved to HealthKit.
+    @Published private(set) var lastAppleHealthExportDate: Date?
+
+    var appleHealthAvailable: Bool { AppleHealthService.isAvailable }
+
+    /// Samples HealthKit already accepted, per (measurement,
+    /// metric); persisted in UserDefaults next to the pending set.
+    private var appleHealthLedger = AppleHealthExportLedger()
+    /// Measurements finalized *while export was enabled* whose
+    /// HealthKit write has not succeeded yet. Only these are ever
+    /// (re)tried — historical records are never backfilled.
+    private var appleHealthPendingIDs: Set<UUID> = []
+
+    private static let appleHealthEnabledKey = "appleHealthEnabled"
+    private static let appleHealthLedgerKey = "appleHealthExportedKeys"
+    private static let appleHealthPendingKey = "appleHealthPendingIDs"
+    private static let appleHealthLastExportKey = "appleHealthLastExportAt"
+    private static let genericAppleHealthErrorMessage =
+        "Apple Health export couldn't finish. Your weigh-in is saved on this device (and Recuerdos sync is unaffected) — export will retry when the app is reopened."
+
     private static let nowMs = { Int64(Date().timeIntervalSince1970 * 1000) }
     private static let genericOutboxErrorMessage =
         "The sync queue couldn't be updated. Your weigh-ins are saved on this device and the queue file was left unchanged — they have not been lost."
@@ -236,6 +271,20 @@ final class AppModel: ObservableObject {
         } else {
             displayUnit = .kg
         }
+        // Apple Health opt-in state: off until the user enables it
+        // in Settings. Ledger + pending set restore as-is; pending
+        // entries only ever retry measurements finalized while
+        // export was enabled (no historical backfill).
+        appleHealthEnabled = UserDefaults.standard.bool(forKey: Self.appleHealthEnabledKey)
+        appleHealthLedger = AppleHealthExportLedger(
+            exportedKeys: UserDefaults.standard.stringArray(forKey: Self.appleHealthLedgerKey) ?? [])
+        appleHealthPendingIDs = Set(
+            (UserDefaults.standard.stringArray(forKey: Self.appleHealthPendingKey) ?? [])
+                .compactMap { UUID(uuidString: $0) })
+        let lastExportSeconds = UserDefaults.standard.double(forKey: Self.appleHealthLastExportKey)
+        if lastExportSeconds > 0 {
+            lastAppleHealthExportDate = Date(timeIntervalSince1970: lastExportSeconds)
+        }
         let store = MeasurementHistoryStore(fileURL: Self.measurementsFileURL())
         measurementStore = store
         var loaded: [OkOkMeasurement] = []
@@ -291,6 +340,7 @@ final class AppModel: ObservableObject {
         // need re-pairing), prime sync state, arm reachability,
         // then reconcile crash-window captures and deliver.
         refreshPairingStatus()
+        refreshAppleHealthStatus()
         refreshSyncState()
         startPathMonitor()
         Task { @MainActor [weak self] in
@@ -343,6 +393,11 @@ final class AppModel: ObservableObject {
             // History is durable at this point. Queue the immutable
             // payload (or a durable parked record) before any send.
             enqueueFinalized(measurement)
+            // Independent Apple Health export (opt-in): runs in its
+            // own task and can never affect the commit above or the
+            // Recuerdos queue path. Only the committed measurement
+            // (exactly-once, this session) is ever handed over.
+            registerAppleHealthExport(measurement)
         }
     }
 
@@ -364,6 +419,119 @@ final class AppModel: ObservableObject {
             refreshSyncState()
             await synchronize()
         }
+    }
+
+    // MARK: Apple Health export
+
+    func refreshAppleHealthStatus() {
+        appleHealthShareStatus = appleHealthService.shareStatus()
+    }
+
+    /// Settings toggle. Turning on runs the explicit authorization
+    /// request; export only becomes enabled if write access was
+    /// granted. Turning off stops future exports (already-written
+    /// HealthKit samples are untouched; pending retries pause).
+    func setAppleHealthEnabled(_ enabled: Bool) {
+        if enabled {
+            enableAppleHealth()
+        } else {
+            appleHealthEnabled = false
+            UserDefaults.standard.set(false, forKey: Self.appleHealthEnabledKey)
+            appleHealthMessage = nil
+        }
+    }
+
+    /// Explicit user action: request write-only authorization for
+    /// the mapped metrics. On denial the toggle stays off and the
+    /// message points at the Health app — weigh-ins remain saved
+    /// locally and Recuerdos sync is unaffected either way.
+    func enableAppleHealth() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard appleHealthService.shareStatus() != .unavailable else {
+                appleHealthShareStatus = .unavailable
+                appleHealthMessage = "Apple Health isn't available on this device, so weigh-ins can't be exported to it. Your weigh-ins are still saved on this device."
+                return
+            }
+            let status = await appleHealthService.requestAuthorization()
+            appleHealthShareStatus = status
+            switch status {
+            case .authorized:
+                appleHealthEnabled = true
+                UserDefaults.standard.set(true, forKey: Self.appleHealthEnabledKey)
+                appleHealthMessage = nil
+                // Retry anything finalized while previously enabled
+                // whose write never landed.
+                await retryPendingAppleHealthExports()
+            case .unavailable:
+                appleHealthMessage = "Apple Health isn't available on this device, so weigh-ins can't be exported to it. Your weigh-ins are still saved on this device."
+            case .denied, .notDetermined:
+                appleHealthMessage = "Apple Health write access wasn't granted. You can allow it in the Health app (your profile → Apps → OkOkScale), then turn export on again. Weigh-ins are saved on this device either way."
+            }
+        }
+    }
+
+    /// Post-finalize Apple Health trigger (opt-in only). Registers
+    /// the committed measurement as pending *before* any attempt,
+    /// then exports off the critical path: failures here never
+    /// throw back into finalization.
+    private func registerAppleHealthExport(_ measurement: OkOkMeasurement) {
+        guard appleHealthEnabled else { return }
+        appleHealthPendingIDs.insert(measurement.id)
+        persistAppleHealthPending()
+        Task { @MainActor [weak self] in
+            await self?.exportMeasurementToAppleHealth(measurement)
+        }
+    }
+
+    /// Foreground/re-enable retry for measurements finalized while
+    /// export was enabled but never successfully written.
+    private func retryPendingAppleHealthExports() async {
+        guard appleHealthEnabled, !appleHealthPendingIDs.isEmpty else { return }
+        // Deterministic order: oldest pending first.
+        let byID = Dictionary(uniqueKeysWithValues: measurements.map { ($0.id, $0) })
+        let due = appleHealthPendingIDs
+            .compactMap { byID[$0] }
+            .sorted { $0.date < $1.date }
+        for measurement in due {
+            await exportMeasurementToAppleHealth(measurement)
+        }
+    }
+
+    private func exportMeasurementToAppleHealth(_ measurement: OkOkMeasurement) async {
+        guard appleHealthEnabled else { return }
+        let pending = appleHealthLedger.pendingSpecs(for: measurement)
+        guard !pending.isEmpty else {
+            appleHealthPendingIDs.remove(measurement.id)
+            persistAppleHealthPending()
+            return
+        }
+        refreshAppleHealthStatus()
+        guard appleHealthShareStatus == .authorized else {
+            // Not granted (anymore): keep the pending entry for a
+            // later retry, surface the honest state, never crash.
+            if appleHealthShareStatus == .denied {
+                appleHealthMessage = "Apple Health write access is turned off for OkOkScale. Re-enable it in the Health app (your profile → Apps → OkOkScale), then reopen this app to retry. Your weigh-in is saved on this device."
+            }
+            return
+        }
+        do {
+            try await appleHealthService.save(pending)
+            appleHealthLedger.markExported(pending)
+            UserDefaults.standard.set(appleHealthLedger.persistedKeys, forKey: Self.appleHealthLedgerKey)
+            appleHealthPendingIDs.remove(measurement.id)
+            persistAppleHealthPending()
+            lastAppleHealthExportDate = Date()
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.appleHealthLastExportKey)
+            appleHealthMessage = nil
+        } catch {
+            appleHealthMessage = Self.genericAppleHealthErrorMessage
+        }
+    }
+
+    private func persistAppleHealthPending() {
+        UserDefaults.standard.set(
+            appleHealthPendingIDs.map(\.uuidString), forKey: Self.appleHealthPendingKey)
     }
 
     /// Capture inputs frozen at finalization: current profile values,
@@ -683,8 +851,12 @@ final class AppModel: ObservableObject {
     /// is foreground + reachability driven, guaranteed no-loss,
     /// never timely (force-quit disables any background work).
     func appDidEnterForeground() {
+        refreshAppleHealthStatus()
         Task { @MainActor [weak self] in
             await self?.synchronize()
+        }
+        Task { @MainActor [weak self] in
+            await self?.retryPendingAppleHealthExports()
         }
     }
 
