@@ -325,5 +325,75 @@ class ReadOnlyGuarantees(unittest.TestCase):
         self.assertIn("HEALTHKIT", out)
 
 
+class CapabilityParsing(unittest.TestCase):
+    """Identification from real API shapes (live captures:
+    list entry `HDCBSXJV7T_APP_GROUPS` type=None;
+    create response id `HDCBSXJV7T_HEALTHKIT`)."""
+
+    def test_healthkit_via_capability_type(self):
+        caps = mod.parse_capabilities(PRESENT_JWT["data"])
+        self.assertEqual(caps[0]["type"], "HEALTHKIT")
+        self.assertEqual(caps[0]["type_source"], "attribute")
+        self.assertIs(caps[0]["enabled"], True)
+        self.assertTrue(mod.healthkit_present(caps))
+
+    def test_healthkit_via_resource_id_suffix(self):
+        caps = mod.parse_capabilities(
+            [{"id": "HDCBSXJV7T_HEALTHKIT", "attributes": {"ownerType": "BUNDLE"}}])
+        self.assertEqual(caps[0]["type"], "HEALTHKIT")
+        self.assertEqual(caps[0]["type_source"], "id-suffix")
+        self.assertIsNone(caps[0]["enabled"])  # omitted, not explicit
+        self.assertTrue(mod.healthkit_present(caps))
+
+    def test_app_groups_via_resource_id_suffix(self):
+        # Exact shape from the successful live list response.
+        caps = mod.parse_capabilities(
+            [{"id": "HDCBSXJV7T_APP_GROUPS", "attributes": {"ownerType": "BUNDLE"}}])
+        self.assertEqual(caps[0]["type"], "APP_GROUPS")
+        self.assertEqual(caps[0]["type_source"], "id-suffix")
+        self.assertFalse(mod.healthkit_present(caps))
+
+    def test_attribute_wins_over_id_suffix(self):
+        caps = mod.parse_capabilities([{
+            "id": "HDCBSXJV7T_HEALTHKIT",
+            "attributes": {"capabilityType": "GAME_CENTER"}}])
+        self.assertEqual(caps[0]["type"], "GAME_CENTER")
+        self.assertEqual(caps[0]["type_source"], "attribute")
+        self.assertFalse(mod.healthkit_present(caps))
+
+    def test_missing_or_malformed_identifiers(self):
+        malformed = [{}, {"id": None}, {"id": ""}, {"id": "NOUNDERSCORE"},
+                     {"id": "x_"}, {"id": 123, "attributes": "bogus"},
+                     "not-a-dict", None]
+        caps = mod.parse_capabilities(malformed)  # must not raise
+        self.assertEqual(len(caps), len(malformed))
+        for cap in caps:
+            self.assertIsNone(cap["type"])
+            self.assertEqual(cap["attributes"], {})
+        self.assertFalse(mod.healthkit_present(caps))
+
+    def test_enabled_omitted_vs_explicit_false(self):
+        omitted = mod.parse_capabilities(
+            [{"id": "HDCBSXJV7T_HEALTHKIT", "attributes": {}}])
+        self.assertIsNone(omitted[0]["enabled"])  # omitted (None)
+        self.assertTrue(mod.healthkit_present(omitted))  # existence implies enabled
+
+        explicit_false = mod.parse_capabilities([{
+            "id": "HDCBSXJV7T_HEALTHKIT",
+            "attributes": {"capabilityType": "HEALTHKIT", "enabled": False}}])
+        self.assertIs(explicit_false[0]["enabled"], False)
+        self.assertFalse(mod.healthkit_present(explicit_false))
+
+    def test_diagnostics_print_full_fields(self):
+        _rc, http, _p, _i, _c, out = run_with(
+            PRESENT_WEB, ["--show-profile"],
+            profile_ent={"com.apple.developer.healthkit": True})
+        self.assertIn("via id-suffix", out)
+        self.assertIn("enabled=omitted", out)
+        self.assertIn("FW3Q33UC49_HEALTHKIT", out)
+        self.assertIn("ownerType", out)  # raw attributes are printed
+        self.assertEqual(http.creates(), [])  # still strictly read-only
+
+
 if __name__ == "__main__":
     unittest.main()

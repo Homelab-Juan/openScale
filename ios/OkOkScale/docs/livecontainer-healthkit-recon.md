@@ -618,6 +618,55 @@ user-run read-only `--show-profile` probe (list + profile), then
 repo canonical script; findings from that probe should be
 appended here before any write.
 
+### Post-refresh probe (diagnostics run, 2026-12-14) — capability survived
+
+The improved diagnostics probe (read-only) returned the full
+capability list: `APP_GROUPS` **and**
+`HEALTHKIT (via id-suffix) enabled=true id=HDCBSXJV7T_HEALTHKIT`,
+with entitlements descriptors for healthkit/access/background-
+delivery. The freshly downloaded profile (UUID
+`5ab5f0a3-1314-40f1-8c82-ee7ccabd5400`, independently re-parsed,
+identical contents) again carries the full trio — **PASS**. Two
+conclusions follow:
+
+1. **The legacy-strip hypothesis is refuted.** HEALTHKIT is still
+   enabled on `HDCBSXJV7T` *after* the SideStore refresh, so
+   SideStore's legacy `updateAppID` did not remove it (whether
+   because no update was needed, or Apple merges rather than
+   replaces — indistinguishable here, and now moot).
+2. **The installed signature lacking HealthKit must therefore be
+   explained at resign/fetch time, not capability time.** Source
+   trace of the shipped pipelines (`OperationStepDefinition`):
+   the *refresh* pipeline is
+   `[updateAppCertificate, verifyCertificate,
+   fetchProvisioningProfiles, cacheResignedMetadata, refreshApp]`
+   — **no resign step**; `RefreshAppOperation` only installs
+   profile data. A profile-only refresh can never add entitlements
+   to an already-signed binary. The full *install* pipeline does
+   resign, but `updateAppCertificate` first loads any
+   **assigned profile** (`ProfileManager.getAssignedProfile`) into
+   `overrideProvisioningProfile`, and
+   `FetchProvisioningProfilesOperation` then returns that override
+   *instead of downloading fresh* — and `InstallAppOperation`
+   re-assigns the override afterwards (self-perpetuating). A stale
+   pre-enable assigned profile for LC would thus survive every
+   reinstall. (Whether LC currently has such an assignment is
+   on-device state not readable from this host; the version
+   change 3.8.15→3.8.14 in the post-refresh dump indicates a
+   source reinstall did occur at some point.)
+
+**Next steps (owner actions, in order):** (a) in standalone
+SideStore, inspect LC's assigned/current provisioning profile
+(name/UUID/expiry) and any custom-profile assignment for LC —
+clear the assignment / delete the stale profile if present;
+(b) reinstall LiveContainer from the SideStore source (install
+pipeline; data preserved as an upgrade, per LC migration docs —
+back up first); (c) re-verify the installed signature
+entitlements from a fresh device dump (expect the trio), then
+proceed to the guest weigh-in test. No further portal writes are
+needed for HealthKit: the capability is enabled and stays enabled
+across SideStore operations.
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via

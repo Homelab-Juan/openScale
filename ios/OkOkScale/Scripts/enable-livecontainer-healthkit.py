@@ -150,34 +150,78 @@ def parse_capabilities(data_list):
     """Normalize v1 capability entries from either session shape.
 
     JWT/API-key sessions expose `attributes.capabilityType`; web
-    sessions may expose the type only as the instance id suffix
-    (e.g. `<seed>_HEALTHKIT`, per Fastlane's BundleIdCapability).
-    Existence of an instance means enabled unless explicitly false.
-    Returns list of dicts {type, enabled, id}."""
+    sessions may omit it and carry the type only as the instance id
+    suffix after the seed prefix (observed live:
+    `HDCBSXJV7T_APP_GROUPS`, created response
+    `HDCBSXJV7T_HEALTHKIT`; cf. Fastlane's
+    `BundleIdCapability#is_type?`). Identification order:
+    explicit attribute wins, else id-suffix inference.
+
+    `enabled` is tri-state: True / False (explicit) or None
+    (omitted — existence then implies enabled, as before, but the
+    distinction is preserved for diagnostics).
+    Returns list of {type, type_source, enabled, id, attributes}."""
     out = []
     for cap in data_list or []:
-        attrs = cap.get("attributes") or {}
-        ctype = attrs.get("capabilityType")
-        cid = cap.get("id") or ""
-        if not ctype and cid:
-            # suffix match against known capability types is handled
-            # by the caller comparing endswith(); record raw id here.
-            ctype = None
+        if not isinstance(cap, dict):
+            out.append({"type": None, "type_source": "none",
+                        "enabled": None, "id": "", "attributes": {}})
+            continue
+        attrs = cap.get("attributes")
+        attrs = attrs if isinstance(attrs, dict) else {}
+        cid = cap.get("id")
+        cid = cid if isinstance(cid, str) else ""
+        ctype_attr = attrs.get("capabilityType")
+        ctype_attr = ctype_attr if isinstance(ctype_attr, str) and ctype_attr else None
+        inferred = infer_capability_type(cid)
+        if ctype_attr:
+            ctype, source = ctype_attr, "attribute"
+        elif inferred:
+            ctype, source = inferred, "id-suffix"
+        else:
+            ctype, source = None, "none"
+        if "enabled" not in attrs:
+            enabled = None
+        elif isinstance(attrs["enabled"], bool):
+            enabled = attrs["enabled"]
+        else:
+            enabled = bool(attrs["enabled"])
         out.append({
             "type": ctype,
-            "enabled": attrs.get("enabled") is not False,
+            "type_source": source,
+            "enabled": enabled,
             "id": cid,
+            "attributes": attrs,
         })
     return out
+
+
+def infer_capability_type(cid):
+    """Infer capability type from a web-session instance id of the
+    form `<seed>_<TYPE>` (e.g. `HDCBSXJV7T_APP_GROUPS`). Returns
+    None for missing/malformed ids (no underscore, empty suffix,
+    non-uppercase suffix)."""
+    if not isinstance(cid, str) or "_" not in cid:
+        return None
+    candidate = cid.split("_", 1)[1]
+    if not candidate or not all(c.isupper() or c.isdigit() or c == "_" for c in candidate):
+        return None
+    return candidate
 
 
 def healthkit_present(caps):
     for cap in caps:
         if cap["enabled"] is False:
             continue
+        if cap["type_source"] == "attribute":
+            # Explicit capabilityType is authoritative; the id
+            # suffix must not override it.
+            if cap["type"] == CAPABILITY_TYPE:
+                return True
+            continue
         if cap["type"] == CAPABILITY_TYPE:
             return True
-        if cap["id"].endswith(CAPABILITY_TYPE):
+        if cap["id"] == CAPABILITY_TYPE or cap["id"].endswith("_" + CAPABILITY_TYPE):
             return True
     return False
 
@@ -260,7 +304,10 @@ def run(args, http, portal, make_headers, confirm_fn, out=print,
         return 1
     caps = parse_capabilities(parsed.get("data") or [])
     for cap in caps:
-        out(f"  capability: type={cap['type']} enabled={cap['enabled']} id={cap['id']}")
+        enabled_s = "omitted" if cap["enabled"] is None else str(cap["enabled"]).lower()
+        out(f"  capability: type={cap['type']} (via {cap['type_source']}) "
+            f"enabled={enabled_s} id={cap['id']} "
+            f"attributes={json.dumps(cap['attributes'], sort_keys=True)}")
     if not caps:
         out("  (no capabilities listed)")
     present = healthkit_present(caps)
