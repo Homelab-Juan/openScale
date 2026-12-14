@@ -761,6 +761,17 @@ acceptance is now empirical: OkOkScale guest → enable Apple
 Health → real weigh-in → sample in Health app (expected source:
 LiveContainer) → trash-delete removes it → Recuerdos unaffected.
 
+*Corroboration (same day, agent-run fresh dump):* with the phone
+reconnected, a new `ideviceinstaller -l -o xml` dump independently
+shows the installed LC (3.8.14, `main/f7965ef`, new bundle path
+after the recovery reinstall) with `com.apple.developer.healthkit
+= true`, `.access = ["health-records"]`, and
+`.background-delivery = true` in its device-reported signature
+entitlements, plus the host `NSHealthUpdateUsageDescription`.
+Layer 4 PRESENT is therefore no longer solely user-run evidence.
+LiveProcess direct inspection remains unavailable (inference
+only); the guest weigh-in below is the deciding test.
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via
