@@ -716,6 +716,26 @@ inspect or clear the on-device assignment (no host access to
 SideStore's database); layer 3 therefore always reports UNKNOWN
 here and must be confirmed in the SideStore UI.
 
+## One-command idempotent setup (bare command)
+
+The helper's default (no-flag) mode is now the automatic setup
+workflow: discover → resolve exact Portal App ID → ds2 capability
+list → create HEALTHKIT **only if absent** (single POST via the
+proven payload, then a verification GET; already-enabled skips
+creation entirely) → fresh profile download to a unique
+timestamped `/tmp/opencode/livecontainer-healthkit-<UTC>.mobileprovision`
+(overwrite protection retained) → per-check validation and the
+four-layer verdict. `--check` remains explicitly read-only,
+`--dry-run` lists capabilities and reports whether creation would
+be necessary (no profile fetch, no writes), and `--discover`
+stays unauthenticated. 39 mocked tests cover already-enabled
+skip, missing→create-once→verify, POST failure, unverified
+creation, duplicate/wrong-team/discovery-conflict aborts with
+zero mutations, dry-run purity, and bare-command routing to
+setup. Capability/profile success still does not imply SideStore
+selected the profile or that the installed binary was re-signed
+with it — layers 3/4 remain as reported by the tool.
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via
