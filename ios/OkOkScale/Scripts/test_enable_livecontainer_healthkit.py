@@ -11,7 +11,8 @@ that were violated by the pre-fix control flow (where
 2. Default mode with HEALTHKIT absent never sends a create POST.
 3. --enable without the exact `ENABLE` confirmation never POSTs.
 4. --enable with confirmation sends exactly one create request,
-   through the Fastlane web-session proxy shape, teamId injected.
+   through the xtool ds2 shape (developerservices2 base, teamId
+   inside urlEncodedQueryParams for GET, attributes.teamId POST).
 5. Team ID is present in both proxy GET body and POST attributes.
 6. App ID / team mismatches abort before any v1 call.
 Plus: mutually exclusive modes, web-session capability shape
@@ -32,8 +33,8 @@ spec.loader.exec_module(mod)
 
 TEAM = mod.TEAM_ID
 APPID = mod.EXPECT_APPID_ID
-CREATE_URL = mod.SERVICES_ACCOUNT + mod.BUNDLE_ID_CAPABILITIES_PATH
-LIST_URL = mod.SERVICES_ACCOUNT + mod.bundle_capabilities_path(APPID)
+CREATE_URL = mod.DS2_BASE + mod.BUNDLE_ID_CAPABILITIES_PATH
+LIST_URL = mod.DS2_BASE + mod.bundle_capabilities_path(APPID)
 
 
 class FakeResponse:
@@ -184,7 +185,8 @@ class ReadOnlyGuarantees(unittest.TestCase):
         url, headers, body = creates[0]
         self.assertEqual(url, CREATE_URL)
         self.assertEqual(_header(headers, "Content-Type"), "application/vnd.api+json")
-        self.assertEqual(_header(headers, "X-Requested-With"), "XMLHttpRequest")
+        self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
+        self.assertIsNone(_header(headers, "X-Requested-With"))  # ds2 shape: not sent
         self.assertIsNone(_header(headers, "X-HTTP-Method-Override"))
         payload = json.loads(body)
         attrs = payload["data"]["attributes"]
@@ -204,8 +206,13 @@ class ReadOnlyGuarantees(unittest.TestCase):
         url, headers, body = gets[0]
         self.assertEqual(url, LIST_URL)
         self.assertEqual(_header(headers, "X-HTTP-Method-Override"), "GET")
-        self.assertEqual(json.loads(body)["teamId"], TEAM)
-        self.assertIn("urlEncodedQueryParams", json.loads(body))
+        self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
+        parsed = json.loads(body)
+        # xtool ds2 shape: teamId inside the encoded query, no sibling key.
+        self.assertNotIn("teamId", parsed)
+        import urllib.parse as _up
+        self.assertEqual(_up.parse_qs(parsed["urlEncodedQueryParams"]),
+                         {"teamId": [TEAM]})
 
     def test_appid_mismatch_aborts_before_any_v1_call(self):
         rc, http, _p, _i, _c, _o = run_with(
@@ -261,7 +268,13 @@ class ReadOnlyGuarantees(unittest.TestCase):
         self.assertEqual(_header(headers, "Content-Type"), "application/vnd.api+json")
         self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
         self.assertEqual(_header(headers, "X-HTTP-Method-Override"), "GET")
-        self.assertEqual(_header(headers, "X-Requested-With"), "XMLHttpRequest")
+        self.assertIsNone(_header(headers, "X-Requested-With"))  # ds2 shape
+        # ds2 base + teamId inside encoded query (xtool shape).
+        self.assertEqual(http.calls[-1][0], LIST_URL)
+        import urllib.parse as _up2
+        self.assertEqual(
+            _up2.parse_qs(json.loads(http.calls[-1][2])["urlEncodedQueryParams"]),
+            {"teamId": [TEAM]})
 
         http2 = FakeHTTP(ABSENT)
         status2, _p2, _r2 = mod.ds2_proxy_post(
@@ -271,7 +284,8 @@ class ReadOnlyGuarantees(unittest.TestCase):
         _u2, headers2, body2 = http2.calls[-1]
         self.assertEqual(_header(headers2, "Content-Type"), "application/vnd.api+json")
         self.assertEqual(_header(headers2, "Accept"), "application/vnd.api+json")
-        self.assertEqual(_header(headers2, "X-Requested-With"), "XMLHttpRequest")
+        self.assertIsNone(_header(headers2, "X-Requested-With"))  # ds2 shape
+        self.assertEqual(http2.calls[-1][0], CREATE_URL)
         self.assertIsNone(_header(headers2, "X-HTTP-Method-Override"))
         self.assertEqual(json.loads(body2)["data"]["attributes"]["teamId"], TEAM)
 
@@ -305,7 +319,8 @@ class ReadOnlyGuarantees(unittest.TestCase):
             rc = mod.main(["--print-payload"])
         out = buf.getvalue()
         self.assertEqual(rc, 0)
-        self.assertIn(mod.SERVICES_ACCOUNT, out)
+        self.assertIn(mod.DS2_BASE, out)
+        self.assertIn(f'"urlEncodedQueryParams": "teamId={TEAM}"', out)
         self.assertIn(f'"teamId": "{TEAM}"', out)
         self.assertIn("HEALTHKIT", out)
 

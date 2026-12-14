@@ -4,38 +4,31 @@
 One-off helper for the openScale iLoader -> SideStore -> LiveContainer
 experiment. Uses BariStore's Python GrandSlam + QH65B2 portal code
 purely as a client library (session/auth only); the newer Developer
-Services v1 calls go through the established Fastlane web-session
-proxy mechanism (see below). This script is a portal client only —
-it does not change the SideStore installation workflow.
+Services v1 calls follow xtool's proven ds2 transport (see below).
+This script is a portal client only — it does not change the
+SideStore installation workflow.
 
-Why the proxy: a direct GET to
-`developerservices2.apple.com/services/v1/bundleIds/{id}/bundleIdCapabilities`
-with a GrandSlam web session fails (observed 2026-12-14: HTTP 403,
-resultCode 3050 "Please select a team") because the v1 API needs an
-explicit team selection that the QH65B2 plist API carries in its
-body but the raw v1 call does not. Fastlane's spaceship
-`Provisioning::Client` (connect_api/provisioning/client.rb) solves
-exactly this for web-session auth:
-
-- Hostname: `https://developer.apple.com/services-account/`
-- proxy_get: HTTP POST to `{hostname}{path}` with JSON body
-  `{"urlEncodedQueryParams": "<encoded params>", "teamId": "<team>"}`
-  and headers `Content-Type: application/vnd.api+json`,
-  `Accept: application/vnd.api+json` (overriding the inherited
-  plist Accept — without it Apple answers 406),
-  `X-HTTP-Method-Override: GET`, `X-Requested-With: XMLHttpRequest`.
-- proxy_post: HTTP POST to `{hostname}{path}` with the JSON:API body
-  mutated to include `data.attributes.teamId = <team>`, headers
-  `Content-Type: application/vnd.api+json`,
-  `Accept: application/vnd.api+json`,
-  `X-Requested-With: XMLHttpRequest` (no method override).
+Transport history (all observed live, 2026-12-14):
+1. Raw ds2 GET (no team selection) -> 403/3050 "Please select a team".
+2. Fastlane services-account proxy -> team selection accepted, but
+   the capability list then failed 403/4100 "does not have a program
+   membership that is eligible for this feature" (frontend gate on
+   that host for this Personal Team), and — before the Accept fix —
+   406 from the inherited plist Accept header.
+3. xtool's ds2 flow (which produced the genuine CMS-signed
+   HealthKit profile for the XTL App ID on this same team) uses:
+   base `https://developerservices2.apple.com/services/`, GET
+   converted to POST with `X-HTTP-Method-Override: GET` and the
+   query — **including `teamId=<team>` inside
+   `urlEncodedQueryParams`** — moved into the JSON body; POST
+   injects `data.attributes.teamId`; Accept/Content-Type
+   `application/vnd.api+json`. That is the shape implemented here
+   (Option 1), with BariStore's GrandSlam portal headers for auth.
 
 Paths/payload shape follow Fastlane's provisioning API
 (`get_bundle_id_capabilities`, `post_bundle_id_capability`) and
-agree with xtool's DeveloperAPI (`CapabilityType.healthkit =
-"HEALTHKIT"`, bundleIdCapabilities create). Auth headers come from
-BariStore's Portal (GrandSlam GS token + anisette portal headers),
-the same web-session credentials the QH65B2 calls already use.
+xtool's DeveloperAPI (`CapabilityType.healthkit = "HEALTHKIT"`,
+bundleIdCapabilities create) — all three sources agree.
 
 Safety contract (read before running):
 - Interactive only in real runs: YOU type the Apple ID
@@ -81,8 +74,8 @@ TEAM_ID = "FW3Q33UC49"
 BUNDLE_ID = "com.kdt.livecontainer.FW3Q33UC49"
 EXPECT_APPID_ID = "HDCBSXJV7T"
 CAPABILITY_TYPE = "HEALTHKIT"
-# Fastlane Provisioning::Client.hostname (web-session proxy host).
-SERVICES_ACCOUNT = "https://developer.apple.com/services-account/"
+# xtool DeveloperAPIXcodeAuthMiddleware baseURL (ds2 frontend).
+DS2_BASE = "https://developerservices2.apple.com/services/"
 BUNDLE_ID_CAPABILITIES_PATH = "v1/bundleIdCapabilities"
 
 
@@ -112,7 +105,7 @@ def _set_header(headers, name, value):
 
 
 def ds2_proxy_get(http, make_headers, team_id, path, params=None):
-    """Fastlane proxy_get: POST with method override, teamId in body.
+    """xtool ds2 GET: POST + override, teamId inside the encoded query.
 
     Returns (status, parsed_json_or_None, raw_bytes)."""
     headers = make_headers()
@@ -122,12 +115,11 @@ def ds2_proxy_get(http, make_headers, team_id, path, params=None):
     # answers 406 (observed live). Override locally, never globally.
     _set_header(headers, "Accept", "application/vnd.api+json")
     _set_header(headers, "X-HTTP-Method-Override", "GET")
-    _set_header(headers, "X-Requested-With", "XMLHttpRequest")
-    body = {
-        "urlEncodedQueryParams": urllib.parse.urlencode(params or {}),
-        "teamId": team_id,
-    }
-    r = http.post(SERVICES_ACCOUNT + path, headers=headers,
+    query = urllib.parse.urlencode(params or {})
+    team_q = urllib.parse.urlencode({"teamId": team_id})
+    query = f"{query}&{team_q}" if query else team_q
+    body = {"urlEncodedQueryParams": query}
+    r = http.post(DS2_BASE + path, headers=headers,
                   body=json.dumps(body).encode())
     raw = r.read()
     try:
@@ -138,14 +130,13 @@ def ds2_proxy_get(http, make_headers, team_id, path, params=None):
 
 
 def ds2_proxy_post(http, make_headers, team_id, path, payload):
-    """Fastlane proxy_post: teamId injected into data.attributes."""
+    """xtool ds2 POST (also Fastlane proxy_post): attributes.teamId."""
     body = copy.deepcopy(payload)
     body["data"]["attributes"]["teamId"] = team_id
     headers = make_headers()
     _set_header(headers, "Content-Type", "application/vnd.api+json")
     _set_header(headers, "Accept", "application/vnd.api+json")
-    _set_header(headers, "X-Requested-With", "XMLHttpRequest")
-    r = http.post(SERVICES_ACCOUNT + path, headers=headers,
+    r = http.post(DS2_BASE + path, headers=headers,
                   body=json.dumps(body).encode())
     raw = r.read()
     try:
@@ -351,20 +342,19 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
 
     if args.print_payload:
-        print("GET (proxy POST with X-HTTP-Method-Override: GET):")
-        print(f"  POST {SERVICES_ACCOUNT}{bundle_capabilities_path(args.expect_appid_id)}")
+        print("GET (ds2 POST with X-HTTP-Method-Override: GET):")
+        print(f"  POST {DS2_BASE}{bundle_capabilities_path(args.expect_appid_id)}")
         print("  headers: Content-Type: application/vnd.api+json, "
-              "X-HTTP-Method-Override: GET, X-Requested-With: XMLHttpRequest")
+              "Accept: application/vnd.api+json, X-HTTP-Method-Override: GET")
         print(json.dumps({
-            "urlEncodedQueryParams": "",
-            "teamId": args.team,
+            "urlEncodedQueryParams": f"teamId={args.team}",
         }, indent=2))
         preview = create_payload(args.expect_appid_id)
         preview["data"]["attributes"]["teamId"] = args.team
-        print("POST (proxy, teamId injected into attributes):")
-        print(f"  POST {SERVICES_ACCOUNT}{BUNDLE_ID_CAPABILITIES_PATH}")
+        print("POST (ds2, teamId injected into attributes):")
+        print(f"  POST {DS2_BASE}{BUNDLE_ID_CAPABILITIES_PATH}")
         print("  headers: Content-Type: application/vnd.api+json, "
-              "X-Requested-With: XMLHttpRequest")
+              "Accept: application/vnd.api+json")
         print(json.dumps(preview, indent=2))
         return 0
 

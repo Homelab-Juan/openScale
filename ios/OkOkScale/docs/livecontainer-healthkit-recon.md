@@ -598,3 +598,22 @@ inconsistent across paths and must be verified step by step.
 No portal writes, no credential use by the agent, and no script
 changes were made during this investigation; `/tmp/opencode/
 baristore-state` remains intact for the next user-run probe.
+
+### Option 1 implemented (script retargeted to xtool ds2 shape)
+
+Per owner approval, the script's v1 transport now mirrors the
+proven Dec 14 flow byte-for-byte in structure: base
+`https://developerservices2.apple.com/services/`; GET → POST with
+`X-HTTP-Method-Override: GET`, body
+`{"urlEncodedQueryParams": "teamId=FW3Q33UC49"}` (teamId *inside*
+the encoded query, no sibling key, no `X-Requested-With`);
+POST create unchanged payload with `data.attributes.teamId`
+injected. Accept/Content-Type JSON:API overrides and all
+read-only guarantees retained. Mocked tests updated to the ds2
+shape (base URL, encoded-query teamId parsing, header absence of
+`X-Requested-With`, print-payload output): **14/14 pass**. The
+fixed script has **not** been run live yet — next step is a
+user-run read-only `--show-profile` probe (list + profile), then
+`--enable` only if the list succeeds. `/tmp` copy synced from the
+repo canonical script; findings from that probe should be
+appended here before any write.
