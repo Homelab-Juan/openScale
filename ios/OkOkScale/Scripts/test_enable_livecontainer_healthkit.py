@@ -1,28 +1,22 @@
 #!/usr/bin/env python3
-"""Mocked-HTTP tests for enable-livecontainer-healthkit.py.
+"""Offline mocked tests for enable-livecontainer-healthkit.py.
 
-No network, no credentials, no BariStore import: the script's
-`run()` orchestration is driven with fake portal/HTTP objects that
-record every request. These tests prove the read-only guarantees
-that were violated by the pre-fix control flow (where
-`--show-profile` could fall through to the ENABLE prompt):
-
-1. --show-profile with HEALTHKIT absent never sends a create POST.
-2. Default mode with HEALTHKIT absent never sends a create POST.
-3. --enable without the exact `ENABLE` confirmation never POSTs.
-4. --enable with confirmation sends exactly one create request,
-   through the xtool ds2 shape (developerservices2 base, teamId
-   inside urlEncodedQueryParams for GET, attributes.teamId POST).
-5. Team ID is present in both proxy GET body and POST attributes.
-6. App ID / team mismatches abort before any v1 call.
-Plus: mutually exclusive modes, web-session capability shape
-parsing, and GET-failure short-circuit (no mutation attempt).
+No network, no devices, no BariStore import: discovery, portal,
+HTTP and profile parsing are faked with recording doubles.
+Fixtures use the known-good identity (team FW3Q33UC49, LC signed id
+com.kdt.livecontainer.FW3Q33UC49, App ID record HDCBSXJV7T) purely as
+regression data — success paths also run with different record ids
+to prove nothing is hardcoded.
 """
 import importlib.util
 import io
 import json
+import plistlib
+import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,16 +25,38 @@ spec = importlib.util.spec_from_file_location("enable_hk", SCRIPT)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
-TEAM = mod.TEAM_ID
-APPID = mod.EXPECT_APPID_ID
+TEAM = "FW3Q33UC49"
+SIGNED = f"com.kdt.livecontainer.{TEAM}"
+ALT_ID = "com.kdt.livecontainer"
+UDID1 = "00008140-000A5D301E80801C"
+UDID2 = "00008110-0011223344556677"
+NOW = datetime(2026, 12, 14, 15, 0, tzinfo=timezone.utc)
 CREATE_URL = mod.DS2_BASE + mod.BUNDLE_ID_CAPABILITIES_PATH
-LIST_URL = mod.DS2_BASE + mod.bundle_capabilities_path(APPID)
+LIST_URL = mod.DS2_BASE + mod.bundle_capabilities_path("HDCBSXJV7T")
+
+
+def lc_app(bid=SIGNED, alt=ALT_ID, team=TEAM, healthkit=None, **extra):
+    ent = {"application-identifier": f"{TEAM}.{bid}",
+           "com.apple.developer.team-identifier": team,
+           "get-task-allow": True}
+    if healthkit is not None:
+        ent["com.apple.developer.healthkit"] = healthkit
+    app = {"CFBundleIdentifier": bid, "CFBundleDisplayName": "LiveContainer",
+           "CFBundleShortVersionString": "3.8.14", "Entitlements": ent}
+    if alt is not None:
+        app["ALTBundleIdentifier"] = alt
+    app.update(extra)
+    return app
+
+
+def other_app(bid="com.example.other"):
+    return {"CFBundleIdentifier": bid, "CFBundleDisplayName": "Other"}
 
 
 class FakeResponse:
-    def __init__(self, status, body_obj=None, raw=None):
+    def __init__(self, status, body_obj=None):
         self.status = status
-        self._raw = raw if raw is not None else json.dumps(body_obj or {}).encode()
+        self._raw = json.dumps(body_obj or {}).encode()
 
     @property
     def ok(self):
@@ -50,349 +66,356 @@ class FakeResponse:
         return self._raw
 
 
-class FakeHTTP:
-    """Records every request; routes capability list/create."""
-
-    def __init__(self, caps_body, caps_status=200, create_status=201):
-        self.calls = []  # (url, headers_copy, body_bytes)
-        self.caps_body = caps_body
-        self.caps_status = caps_status
-        self.create_status = create_status
-
-    def post(self, url, headers=None, body=None, **_kw):
-        self.calls.append((url, dict(headers or {}), body or b""))
-        if url == LIST_URL:
-            return FakeResponse(self.caps_status, self.caps_body)
-        if url == CREATE_URL:
-            return FakeResponse(self.create_status,
-                                {"data": {"id": "newcap1", "type": "bundleIdCapabilities"}})
-        raise AssertionError(f"unexpected URL: {url}")
-
-    # Any non-POST transport use is a test failure by construction:
-    # the fixed script must only ever POST (proxy) on this transport.
-    def get(self, *a, **k):
-        raise AssertionError("direct GET must not be used (403 team selection)")
-
-    def creates(self):
-        """Capability-create requests: POST to the create path
-        WITHOUT the GET method-override header."""
-        out = []
-        for url, headers, body in self.calls:
-            if url == CREATE_URL and _header(headers, "X-HTTP-Method-Override") is None:
-                out.append((url, headers, body))
-        return out
-
-    def proxy_gets(self):
-        return [(u, h, b) for (u, h, b) in self.calls
-                if _header(h, "X-HTTP-Method-Override") == "GET"]
-
-
 def _header(headers, name):
-    for k, v in headers.items():
+    for k, v in (headers or {}).items():
         if k.lower() == name.lower():
             return v
     return None
 
 
+class FakeHTTP:
+    """Records requests. Only the proxy-GET list route is served;
+    any capability-create POST is recorded as a mutation."""
+
+    def __init__(self, caps_body=None, caps_status=200):
+        self.calls = []
+        self.caps_body = caps_body if caps_body is not None else {"data": [
+            {"id": "HDCBSXJV7T_HEALTHKIT",
+             "attributes": {"capabilityType": "HEALTHKIT", "enabled": True}}]}
+        self.caps_status = caps_status
+
+    def post(self, url, headers=None, body=None, **_kw):
+        self.calls.append((url, dict(headers or {}), body or b""))
+        if url == CREATE_URL:
+            return FakeResponse(201, {"data": {"id": "should-not-happen"}})
+        if "/bundleIdCapabilities" in url:
+            return FakeResponse(self.caps_status, self.caps_body)
+        raise AssertionError(f"unexpected URL: {url}")
+
+    def get(self, *a, **k):
+        raise AssertionError("direct GET must not be used (ds2 proxy POST expected)")
+
+    def mutations(self):
+        return [(u, h, b) for (u, h, b) in self.calls
+                if u == CREATE_URL and _header(h, "X-HTTP-Method-Override") is None]
+
+
 class FakePortal:
-    def __init__(self, team_ids=None, app_id=None, identifier=None):
-        self._teams = [SimpleNamespace(id=t) for t in
-                       (team_ids if team_ids is not None else [TEAM])]
-        self._app = SimpleNamespace(
-            id=app_id or APPID,
-            identifier=identifier or mod.BUNDLE_ID,
-            name="LiveContainer")
+    def __init__(self, team_ids=None, apps=None):
+        self._teams = [SimpleNamespace(id=t) for t in (team_ids or [TEAM])]
+        self._apps = apps if apps is not None else [
+            SimpleNamespace(id="HDCBSXJV7T", identifier=SIGNED, name="LiveContainer")]
         self.profile_calls = 0
 
     def teams(self):
         return self._teams
 
     def app_ids(self, team_id):
-        return [self._app]
-
-    def certificate_list(self, team_id):
-        return []
+        return self._apps
 
     def profile(self, team_id, app):
         self.profile_calls += 1
-        return b"unused-der"
+        return b"fake-der"
+
+
+def make_profile(**ent_overrides):
+    ent = {
+        "application-identifier": f"{TEAM}.{SIGNED}",
+        "com.apple.developer.team-identifier": TEAM,
+        "get-task-allow": True,
+        "com.apple.developer.healthkit": True,
+        "com.apple.developer.healthkit.access": ["health-records"],
+        "com.apple.developer.healthkit.background-delivery": True,
+        "keychain-access-groups": [f"{TEAM}.*"],
+    }
+    ent.update(ent_overrides)
+    return {
+        "Name": f"iOS Team Provisioning Profile: {SIGNED}",
+        "UUID": "239fb2d3-7c38-4bee-896c-fb538d320ea5",
+        "CreationDate": datetime(2026, 12, 14, 15, 11, 39, tzinfo=timezone.utc),
+        "ExpirationDate": datetime(2026, 12, 21, 15, 11, 39, tzinfo=timezone.utc),
+        "TeamIdentifier": [TEAM],
+        "ApplicationIdentifierPrefix": [TEAM],
+        "ProvisionedDevices": [UDID1],
+        "Entitlements": ent,
+        "DeveloperCertificates": [b"der0"],
+    }
+
+
+def cert_infos(serial="29961BB9484A58663144303538414D07"):
+    return [{"sha1": "736b5226919eed7b9bd54ae87cb7da084866c12b",
+             "serial": serial,
+             "not_before": datetime(2026, 12, 14, 12, 45, tzinfo=timezone.utc),
+             "not_after": datetime(2027, 12, 14, 12, 45, tzinfo=timezone.utc)}]
 
 
 def make_args(*argv):
     return mod.build_parser().parse_args(list(argv))
 
 
-def run_with(caps_body, argv, confirm="ENABLE", caps_status=200,
-             team_ids=None, app_id=None, profile_ent=None):
-    http = FakeHTTP(caps_body, caps_status=caps_status)
-    portal = FakePortal(team_ids=team_ids, app_id=app_id)
-    inspector_calls = []
+def discover_deps(udids, apps_by_udid=None, ipa=None):
+    return {
+        "list_devices": lambda: list(udids),
+        "list_apps": lambda udid: list((apps_by_udid or {}).get(udid, [])),
+        "read_ipa_identity": ipa or (lambda p: (_ for _ in ()).throw(AssertionError("no ipa expected"))),
+    }
 
-    def inspector(portal_, team_id, app, out_path, out):
-        inspector_calls.append(True)
-        return profile_ent if profile_ent is not None else {
-            "com.apple.developer.healthkit": True}
 
-    confirm_calls = []
-
-    def confirm_fn():
-        confirm_calls.append(True)
-        return confirm
-
+def run_discover(argv, deps):
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc = mod.run(make_args(*argv), http, portal,
-                     make_headers=lambda: {}, confirm_fn=confirm_fn,
-                     out=print, profile_inspector=inspector)
-    return rc, http, portal, inspector_calls, confirm_calls, buf.getvalue()
+        rc = mod.run_discover(make_args(*argv), deps)
+    return rc, buf.getvalue()
 
 
-ABSENT = {"data": []}
-PRESENT_JWT = {"data": [{"id": "cap1", "attributes": {
-    "capabilityType": "HEALTHKIT", "enabled": True}}]}
-PRESENT_WEB = {"data": [{"id": "FW3Q33UC49_HEALTHKIT", "attributes": {
-    "ownerType": "BUNDLE"}}]}
+def check_deps(udids, apps_by_udid=None, portal=None, http=None,
+               profile=None, certs=None, ipa=None):
+    deps = discover_deps(udids, apps_by_udid, ipa=ipa)
+    deps.update({
+        "portal": portal or FakePortal(),
+        "http": http or FakeHTTP(),
+        "make_headers": lambda: {},
+        "parse_profile": lambda der: (profile if profile is not None else make_profile(),
+                                      certs if certs is not None else cert_infos()),
+        "now_fn": lambda: NOW,
+    })
+    return deps
 
 
-class ReadOnlyGuarantees(unittest.TestCase):
-    def test_show_profile_absent_never_creates(self):
-        # Regression test for the pre-fix fall-through bug.
-        rc, http, _p, inspected, _c, _o = run_with(
-            ABSENT, ["--show-profile"],
-            profile_ent={"com.apple.developer.healthkit": False})
-        self.assertEqual(http.creates(), [])
-        self.assertEqual(len(inspected), 1)  # profile was inspected (read-only)
-        self.assertEqual(rc, 0)  # report-only mode
+def run_check(argv, deps, out_profile=None):
+    # Default to a temp output path that does not exist.
+    if out_profile is None:
+        fd, out_profile = tempfile.mkstemp(suffix=".mobileprovision")
+        import os
+        os.close(fd)
+        os.unlink(out_profile)
+    argv = list(argv) + ["--out-profile", out_profile]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = mod.run_check(make_args(*argv), deps)
+    return rc, buf.getvalue(), out_profile
 
-    def test_default_absent_never_creates(self):
-        rc, http, _p, inspected, _c, _o = run_with(ABSENT, [])
-        self.assertEqual(http.creates(), [])
-        self.assertEqual(inspected, [])  # no profile download in default mode
+
+class DiscoveryTests(unittest.TestCase):
+    def test_one_device_one_livecontainer(self):
+        rc, out = run_discover(
+            ["--discover"], discover_deps([UDID1], {UDID1: [other_app(), lc_app()]}))
         self.assertEqual(rc, 0)
+        self.assertIn(SIGNED, out)
+        self.assertIn("tier=strong", out)
 
-    def test_enable_without_exact_confirmation_never_creates(self):
-        for bad in ("enable", "yes", "", "ENABLE "):
-            rc, http, _p, _i, confirm_calls, _o = run_with(
-                ABSENT, ["--enable"], confirm=bad)
-            self.assertEqual(http.creates(), [], f"confirm={bad!r} must not POST")
+    def test_multiple_devices_explicit_udid(self):
+        deps = discover_deps([UDID1, UDID2], {UDID2: [lc_app()]})
+        rc, out = run_discover(["--discover", "--udid", UDID2], deps)
+        self.assertEqual(rc, 0)
+        self.assertIn(UDID2, out)
+
+    def test_multiple_devices_no_udid_is_ambiguous(self):
+        rc, out = run_discover(["--discover"],
+                               discover_deps([UDID1, UDID2], {UDID1: [lc_app()]}))
+        self.assertEqual(rc, 2)
+        self.assertIn("multiple devices", out)
+
+    def test_no_device_no_fallback(self):
+        rc, out = run_discover(["--discover"], discover_deps([]))
+        self.assertEqual(rc, 2)
+        self.assertIn("no iOS device", out)
+
+    def test_no_livecontainer_candidate(self):
+        rc, out = run_discover(["--discover"],
+                               discover_deps([UDID1], {UDID1: [other_app()]}))
+        self.assertEqual(rc, 2)
+        self.assertIn("no LiveContainer found", out)
+
+    def test_multiple_livecontainer_candidates_ambiguous(self):
+        apps = [lc_app(), lc_app(bid=SIGNED)]
+        rc, out = run_discover(["--discover"], discover_deps([UDID1], {UDID1: apps}))
+        self.assertEqual(rc, 2)
+        self.assertIn("ambiguous", out)
+
+    def test_alt_missing_falls_back_to_signed_id_tier(self):
+        found = mod.find_livecontainer([lc_app(alt=None)], TEAM)
+        self.assertEqual(found["status"], "one")
+        self.assertEqual(found["tier"], "medium")
+
+    def test_alt_mismatch_is_not_strong(self):
+        found = mod.find_livecontainer([lc_app(alt="com.example.fake")], TEAM)
+        self.assertNotEqual(found["tier"], "strong")
+        # signed id still matches -> medium tier remains acceptable
+        self.assertEqual(found["status"], "one")
+
+    def test_team_mismatch_excluded(self):
+        found = mod.find_livecontainer([lc_app(team="OTHERTEAM1")], TEAM)
+        self.assertEqual(found["status"], "none")
+        self.assertTrue(any("OTHERTEAM1" in s for s in found["inconsistencies"]))
+
+    def test_bundle_id_fallback_without_device(self):
+        rc, out = run_discover(["--discover", "--bundle-id", SIGNED], discover_deps([]))
+        self.assertEqual(rc, 0)
+        self.assertIn(SIGNED, out)
+
+    def test_conflicting_sources_abort(self):
+        rc, out = run_discover(
+            ["--discover", "--bundle-id", "com.other.app"],
+            discover_deps([UDID1], {UDID1: [lc_app()]}))
+        self.assertEqual(rc, 2)
+        self.assertIn("conflicting", out)
+
+    def test_ipa_fallback_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            ipa = Path(td) / "LiveContainer+SideStore.ipa"
+            info = {"CFBundleIdentifier": ALT_ID, "CFBundleDisplayName": "LiveContainer"}
+            with zipfile.ZipFile(ipa, "w") as z:
+                z.writestr("Payload/LiveContainer.app/Info.plist",
+                           plistlib.dumps(info))
+            ident = mod.ipa_identity(str(ipa))
+            self.assertEqual(ident["bundle_id"], ALT_ID)
+            rc, out = run_discover(["--discover", "--ipa", str(ipa)],
+                                   discover_deps([], ipa=mod.ipa_identity))
+            self.assertEqual(rc, 0)
+            self.assertIn(SIGNED, out)  # normalized: unsigned + .TEAM
+
+
+class PortalResolutionTests(unittest.TestCase):
+    def _deps(self, portal, http=None):
+        return check_deps([UDID1], {UDID1: [lc_app()]}, portal=portal, http=http)
+
+    def test_exact_match_dynamic_record_id(self):
+        portal = FakePortal(apps=[SimpleNamespace(
+            id="NEWRECORD1", identifier=SIGNED, name="LiveContainer")])
+        rc, out, _p = run_check(["--check"], self._deps(portal))
+        self.assertEqual(rc, 0)
+        self.assertIn("NEWRECORD1", out)  # resolved dynamically, not HDCBSXJV7T
+
+    def test_no_portal_match_aborts(self):
+        portal = FakePortal(apps=[SimpleNamespace(
+            id="X1", identifier="com.other.app", name="Other")])
+        rc, _o, _p = run_check(["--check"], self._deps(portal))
+        self.assertEqual(rc, 2)
+
+    def test_multiple_portal_matches_abort(self):
+        dup = SimpleNamespace(id="DUP1", identifier=SIGNED, name="LiveContainer")
+        portal = FakePortal(apps=[dup, SimpleNamespace(
+            id="DUP2", identifier=SIGNED, name="LiveContainer")])
+        rc, _o, _p = run_check(["--check"], self._deps(portal))
+        self.assertEqual(rc, 2)
+
+    def test_expect_appid_id_assertion(self):
+        portal = FakePortal()  # HDCBSXJV7T
+        rc, _o, _p = run_check(["--check", "--expect-appid-id", "HDCBSXJV7T"], self._deps(portal))
+        self.assertEqual(rc, 0)
+        rc2, _o2, _p2 = run_check(["--check", "--expect-appid-id", "WRONGID"], self._deps(FakePortal()))
+        self.assertEqual(rc2, 2)
+
+    def test_selected_team_not_visible_aborts(self):
+        portal = FakePortal(team_ids=["OTHERTEAM1"])
+        rc, _o, _p = run_check(["--check"], self._deps(portal))
+        self.assertEqual(rc, 2)
+
+
+class ProfileValidationTests(unittest.TestCase):
+    def _validate(self, profile=None, certs=None, udid=UDID1, expect_serials=()):
+        ctx = {"team_id": TEAM, "signed_bundle_id": SIGNED, "udid": udid,
+               "now": NOW, "expect_serials": set(expect_serials)}
+        return mod.validate_profile(profile or make_profile(),
+                                    certs if certs is not None else cert_infos(), ctx)
+
+    def _status(self, checks, name):
+        return {n: s for n, s, _d in checks}[name]
+
+    def test_valid_profile_all_pass(self):
+        checks = self._validate()
+        for _n, status, _d in checks:
+            self.assertEqual(status, "PASS", _n)
+        self.assertTrue(mod.profile_overall_ok(checks, udid_selected=True))
+
+    def test_expired_profile_fails(self):
+        p = make_profile()
+        p["ExpirationDate"] = datetime(2026, 12, 13, tzinfo=timezone.utc)
+        checks = self._validate(profile=p)
+        self.assertEqual(self._status(checks, "not_expired"), "FAIL")
+        self.assertFalse(mod.profile_overall_ok(checks, udid_selected=True))
+
+    def test_missing_healthkit_entitlements_fail_individually(self):
+        for key, check in [
+            ("com.apple.developer.healthkit", "healthkit_true"),
+            ("com.apple.developer.healthkit.access", "healthkit_access"),
+            ("com.apple.developer.healthkit.background-delivery", "healthkit_background_delivery"),
+        ]:
+            ent = {k: v for k, v in make_profile()["Entitlements"].items() if k != key}
+            p = make_profile()
+            p["Entitlements"] = ent
+            checks = self._validate(profile=p)
+            self.assertEqual(self._status(checks, check), "FAIL", key)
+
+    def test_missing_signing_certificate_fails(self):
+        checks = self._validate(certs=[])
+        self.assertEqual(self._status(checks, "signing_certificate"), "FAIL")
+
+    def test_expected_serial_mismatch_fails(self):
+        checks = self._validate(expect_serials=("571934E9E173E5DB4B663333C1F85469",))
+        # PJG2 fixture cert present, WW6R serial expected but absent-from-fixture:
+        # WW6R is not in fixture cert_infos, so this must FAIL.
+        self.assertEqual(self._status(checks, "signing_certificate"), "FAIL")
+
+    def test_device_not_provisioned_fails(self):
+        checks = self._validate(udid=UDID2)
+        self.assertEqual(self._status(checks, "device_authorized"), "FAIL")
+
+    def test_fallback_mode_device_unknown_but_not_required(self):
+        checks = self._validate(udid=None)
+        self.assertEqual(self._status(checks, "device_authorized"), "UNKNOWN")
+        self.assertTrue(mod.profile_overall_ok(checks, udid_selected=False))
+
+
+class CheckFlowTests(unittest.TestCase):
+    def test_overwrite_refused_without_flag(self):
+        http = FakeHTTP()
+        portal = FakePortal()
+        deps = check_deps([UDID1], {UDID1: [lc_app()]}, portal=portal, http=http)
+        with tempfile.TemporaryDirectory() as td:
+            existing = str(Path(td) / "existing.mobileprovision")
+            Path(existing).write_bytes(b"keep-me")
+            rc, _o, _p = run_check(["--check"], deps, out_profile=existing)
             self.assertEqual(rc, 2)
-            self.assertEqual(len(confirm_calls), 1)
+            self.assertEqual(Path(existing).read_bytes(), b"keep-me")
+            self.assertEqual(portal.profile_calls, 0)  # refused before download
+            self.assertEqual(http.mutations(), [])
 
-    def test_enable_confirmed_exactly_one_create(self):
-        rc, http, _p, inspected, _c, _o = run_with(ABSENT, ["--enable"])
-        creates = http.creates()
-        self.assertEqual(len(creates), 1)
-        url, headers, body = creates[0]
-        self.assertEqual(url, CREATE_URL)
-        self.assertEqual(_header(headers, "Content-Type"), "application/vnd.api+json")
-        self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
-        self.assertIsNone(_header(headers, "X-Requested-With"))  # ds2 shape: not sent
-        self.assertIsNone(_header(headers, "X-HTTP-Method-Override"))
-        payload = json.loads(body)
-        attrs = payload["data"]["attributes"]
-        self.assertEqual(attrs["capabilityType"], "HEALTHKIT")
-        self.assertEqual(attrs["settings"], [])
-        self.assertEqual(attrs["teamId"], TEAM)
-        rel = payload["data"]["relationships"]
-        self.assertEqual(rel["bundleId"]["data"]["id"], APPID)
-        self.assertEqual(rel["capability"]["data"]["id"], "HEALTHKIT")
-        self.assertEqual(len(inspected), 1)
+    def test_overwrite_flag_replaces(self):
+        portal = FakePortal()
+        deps = check_deps([UDID1], {UDID1: [lc_app()]}, portal=portal)
+        with tempfile.TemporaryDirectory() as td:
+            existing = str(Path(td) / "existing.mobileprovision")
+            Path(existing).write_bytes(b"old")
+            rc, _o, _p = run_check(["--check", "--overwrite"], deps, out_profile=existing)
+            self.assertEqual(rc, 0)
+            self.assertEqual(Path(existing).read_bytes(), b"fake-der")
+
+    def test_read_only_never_mutates(self):
+        http = FakeHTTP()
+        deps = check_deps([UDID1], {UDID1: [lc_app(healthkit=True)]}, http=http)
+        rc, out, _p = run_check(["--check"], deps)
         self.assertEqual(rc, 0)
+        self.assertEqual(http.mutations(), [])
+        for url, headers, _b in http.calls:
+            self.assertIn("/bundleIds/", url)
+            self.assertEqual(_header(headers, "X-HTTP-Method-Override"), "GET")
+        # Four layers are reported distinctly; layer 3 stays UNKNOWN.
+        for marker in ["1. Portal HEALTHKIT capability",
+                       "2. Downloaded profile entitlements",
+                       "3. SideStore selected this profile: UNKNOWN",
+                       "4. Installed executable signature"]:
+            self.assertIn(marker, out)
 
-    def test_team_id_present_in_proxy_requests(self):
-        _rc, http, _p, _i, _c, _o = run_with(ABSENT, ["--enable"])
-        gets = http.proxy_gets()
-        self.assertEqual(len(gets), 1)
-        url, headers, body = gets[0]
-        self.assertEqual(url, LIST_URL)
-        self.assertEqual(_header(headers, "X-HTTP-Method-Override"), "GET")
-        self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
-        parsed = json.loads(body)
-        # xtool ds2 shape: teamId inside the encoded query, no sibling key.
-        self.assertNotIn("teamId", parsed)
-        import urllib.parse as _up
-        self.assertEqual(_up.parse_qs(parsed["urlEncodedQueryParams"]),
-                         {"teamId": [TEAM]})
-
-    def test_appid_mismatch_aborts_before_any_v1_call(self):
-        rc, http, _p, _i, _c, _o = run_with(
-            ABSENT, ["--enable"], app_id="WRONGID000")
-        self.assertEqual(rc, 2)
-        self.assertEqual(http.calls, [])
-
-    def test_team_mismatch_aborts_before_any_v1_call(self):
-        rc, http, _p, _i, _c, _o = run_with(
-            ABSENT, ["--enable"], team_ids=["OTHERTEAM1"])
-        self.assertEqual(rc, 2)
-        self.assertEqual(http.calls, [])
-
-    def test_enable_and_show_profile_are_mutually_exclusive(self):
-        with self.assertRaises(SystemExit):
-            mod.build_parser().parse_args(["--enable", "--show-profile"])
-
-    def test_web_session_shape_counts_as_present(self):
-        rc, http, _p, inspected, confirm_calls, _o = run_with(
-            PRESENT_WEB, ["--enable"])
-        self.assertEqual(http.creates(), [])
-        self.assertEqual(confirm_calls, [])  # never prompted: already enabled
-        self.assertEqual(len(inspected), 1)
-        self.assertEqual(rc, 0)
-
-    def test_jwt_shape_counts_as_present(self):
-        rc, http, _p, _i, _c, _o = run_with(PRESENT_JWT, [])
-        self.assertEqual(http.creates(), [])
-        self.assertEqual(rc, 0)
-
-    def test_get_failure_never_mutates(self):
-        # Even in --enable mode with confirmation ready, a failed
-        # capability list must short-circuit before any create.
-        rc, http, _p, _i, confirm_calls, _o = run_with(
-            ABSENT, ["--enable"], caps_status=403)
-        self.assertEqual(rc, 1)
-        self.assertEqual(http.creates(), [])
-        self.assertEqual(confirm_calls, [])
-
-    def test_proxy_helpers_override_plist_accept_and_content_type(self):
-        # Regression: BariStore base headers seed Accept/Content-Type
-        # as text/x-xml-plist; the v1 proxy must override BOTH to
-        # JSON:API or Apple answers 406 (observed live).
-        plist_headers = lambda: {  # noqa: E731 - fresh copy per call
-            "Content-Type": "text/x-xml-plist",
-            "Accept": "text/x-xml-plist",
-        }
-        http = FakeHTTP(ABSENT)
-        status, _p, _r = mod.ds2_proxy_get(
-            http, plist_headers, TEAM, mod.bundle_capabilities_path(APPID))
-        self.assertEqual(status, 200)
-        _u, headers, _b = http.calls[-1]
-        self.assertEqual(_header(headers, "Content-Type"), "application/vnd.api+json")
-        self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
-        self.assertEqual(_header(headers, "X-HTTP-Method-Override"), "GET")
-        self.assertIsNone(_header(headers, "X-Requested-With"))  # ds2 shape
-        # ds2 base + teamId inside encoded query (xtool shape).
-        self.assertEqual(http.calls[-1][0], LIST_URL)
-        import urllib.parse as _up2
-        self.assertEqual(
-            _up2.parse_qs(json.loads(http.calls[-1][2])["urlEncodedQueryParams"]),
-            {"teamId": [TEAM]})
-
-        http2 = FakeHTTP(ABSENT)
-        status2, _p2, _r2 = mod.ds2_proxy_post(
-            http2, plist_headers, TEAM, mod.BUNDLE_ID_CAPABILITIES_PATH,
-            mod.create_payload(APPID))
-        self.assertEqual(status2, 201)
-        _u2, headers2, body2 = http2.calls[-1]
-        self.assertEqual(_header(headers2, "Content-Type"), "application/vnd.api+json")
-        self.assertEqual(_header(headers2, "Accept"), "application/vnd.api+json")
-        self.assertIsNone(_header(headers2, "X-Requested-With"))  # ds2 shape
-        self.assertEqual(http2.calls[-1][0], CREATE_URL)
-        self.assertIsNone(_header(headers2, "X-HTTP-Method-Override"))
-        self.assertEqual(json.loads(body2)["data"]["attributes"]["teamId"], TEAM)
-
-    def test_run_flow_sends_jsonapi_accept(self):
-        # End-to-end through run(): even with plist-seeded base
-        # headers, every recorded request advertises JSON:API.
-        http = FakeHTTP(ABSENT)
-
-        def plist_headers():
-            return {"Content-Type": "text/x-xml-plist",
-                    "Accept": "text/x-xml-plist"}
-
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = mod.run(make_args("--show-profile"), http, FakePortal(),
-                         make_headers=plist_headers,
-                         confirm_fn=lambda: "ENABLE",
-                         out=print,
-                         profile_inspector=lambda *a, **k: {
-                             "com.apple.developer.healthkit": False})
-        self.assertEqual(rc, 0)
-        self.assertTrue(http.calls)
-        for _u, headers, _b in http.calls:
-            self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
-            self.assertEqual(_header(headers, "Content-Type"), "application/vnd.api+json")
-        self.assertEqual(http.creates(), [])
-
-    def test_print_payload_offline(self):
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = mod.main(["--print-payload"])
-        out = buf.getvalue()
-        self.assertEqual(rc, 0)
-        self.assertIn(mod.DS2_BASE, out)
-        self.assertIn(f'"urlEncodedQueryParams": "teamId={TEAM}"', out)
-        self.assertIn(f'"teamId": "{TEAM}"', out)
-        self.assertIn("HEALTHKIT", out)
-
-
-class CapabilityParsing(unittest.TestCase):
-    """Identification from real API shapes (live captures:
-    list entry `HDCBSXJV7T_APP_GROUPS` type=None;
-    create response id `HDCBSXJV7T_HEALTHKIT`)."""
-
-    def test_healthkit_via_capability_type(self):
-        caps = mod.parse_capabilities(PRESENT_JWT["data"])
-        self.assertEqual(caps[0]["type"], "HEALTHKIT")
-        self.assertEqual(caps[0]["type_source"], "attribute")
-        self.assertIs(caps[0]["enabled"], True)
-        self.assertTrue(mod.healthkit_present(caps))
-
-    def test_healthkit_via_resource_id_suffix(self):
-        caps = mod.parse_capabilities(
-            [{"id": "HDCBSXJV7T_HEALTHKIT", "attributes": {"ownerType": "BUNDLE"}}])
-        self.assertEqual(caps[0]["type"], "HEALTHKIT")
-        self.assertEqual(caps[0]["type_source"], "id-suffix")
-        self.assertIsNone(caps[0]["enabled"])  # omitted, not explicit
-        self.assertTrue(mod.healthkit_present(caps))
-
-    def test_app_groups_via_resource_id_suffix(self):
-        # Exact shape from the successful live list response.
-        caps = mod.parse_capabilities(
-            [{"id": "HDCBSXJV7T_APP_GROUPS", "attributes": {"ownerType": "BUNDLE"}}])
-        self.assertEqual(caps[0]["type"], "APP_GROUPS")
-        self.assertEqual(caps[0]["type_source"], "id-suffix")
-        self.assertFalse(mod.healthkit_present(caps))
-
-    def test_attribute_wins_over_id_suffix(self):
-        caps = mod.parse_capabilities([{
-            "id": "HDCBSXJV7T_HEALTHKIT",
-            "attributes": {"capabilityType": "GAME_CENTER"}}])
-        self.assertEqual(caps[0]["type"], "GAME_CENTER")
-        self.assertEqual(caps[0]["type_source"], "attribute")
-        self.assertFalse(mod.healthkit_present(caps))
-
-    def test_missing_or_malformed_identifiers(self):
-        malformed = [{}, {"id": None}, {"id": ""}, {"id": "NOUNDERSCORE"},
-                     {"id": "x_"}, {"id": 123, "attributes": "bogus"},
-                     "not-a-dict", None]
-        caps = mod.parse_capabilities(malformed)  # must not raise
-        self.assertEqual(len(caps), len(malformed))
-        for cap in caps:
-            self.assertIsNone(cap["type"])
-            self.assertEqual(cap["attributes"], {})
-        self.assertFalse(mod.healthkit_present(caps))
-
-    def test_enabled_omitted_vs_explicit_false(self):
-        omitted = mod.parse_capabilities(
-            [{"id": "HDCBSXJV7T_HEALTHKIT", "attributes": {}}])
-        self.assertIsNone(omitted[0]["enabled"])  # omitted (None)
-        self.assertTrue(mod.healthkit_present(omitted))  # existence implies enabled
-
-        explicit_false = mod.parse_capabilities([{
-            "id": "HDCBSXJV7T_HEALTHKIT",
-            "attributes": {"capabilityType": "HEALTHKIT", "enabled": False}}])
-        self.assertIs(explicit_false[0]["enabled"], False)
-        self.assertFalse(mod.healthkit_present(explicit_false))
-
-    def test_diagnostics_print_full_fields(self):
-        _rc, http, _p, _i, _c, out = run_with(
-            PRESENT_WEB, ["--show-profile"],
-            profile_ent={"com.apple.developer.healthkit": True})
-        self.assertIn("via id-suffix", out)
-        self.assertIn("enabled=omitted", out)
-        self.assertIn("FW3Q33UC49_HEALTHKIT", out)
-        self.assertIn("ownerType", out)  # raw attributes are printed
-        self.assertEqual(http.creates(), [])  # still strictly read-only
+    def test_capability_absent_layers_and_exit(self):
+        http = FakeHTTP(caps_body={"data": [
+            {"id": "HDCBSXJV7T_APP_GROUPS", "attributes": {"enabled": True}}]})
+        deps = check_deps([UDID1], {UDID1: [lc_app()]}, http=http)
+        rc, out, _p = run_check(["--check"], deps)
+        self.assertEqual(rc, 1)  # layer 1 NOT ENABLED -> overall FAIL
+        self.assertIn("Portal HEALTHKIT capability: NOT ENABLED", out)
+        self.assertEqual(http.mutations(), [])
 
 
 if __name__ == "__main__":
