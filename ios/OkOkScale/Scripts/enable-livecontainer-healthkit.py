@@ -21,10 +21,13 @@ exactly this for web-session auth:
 - proxy_get: HTTP POST to `{hostname}{path}` with JSON body
   `{"urlEncodedQueryParams": "<encoded params>", "teamId": "<team>"}`
   and headers `Content-Type: application/vnd.api+json`,
+  `Accept: application/vnd.api+json` (overriding the inherited
+  plist Accept — without it Apple answers 406),
   `X-HTTP-Method-Override: GET`, `X-Requested-With: XMLHttpRequest`.
 - proxy_post: HTTP POST to `{hostname}{path}` with the JSON:API body
   mutated to include `data.attributes.teamId = <team>`, headers
   `Content-Type: application/vnd.api+json`,
+  `Accept: application/vnd.api+json`,
   `X-Requested-With: XMLHttpRequest` (no method override).
 
 Paths/payload shape follow Fastlane's provisioning API
@@ -114,6 +117,10 @@ def ds2_proxy_get(http, make_headers, team_id, path, params=None):
     Returns (status, parsed_json_or_None, raw_bytes)."""
     headers = make_headers()
     _set_header(headers, "Content-Type", "application/vnd.api+json")
+    # BariStore base headers inherit Accept: text/x-xml-plist from the
+    # QH65B2 flows; the v1 proxy must advertise JSON:API, else Apple
+    # answers 406 (observed live). Override locally, never globally.
+    _set_header(headers, "Accept", "application/vnd.api+json")
     _set_header(headers, "X-HTTP-Method-Override", "GET")
     _set_header(headers, "X-Requested-With", "XMLHttpRequest")
     body = {
@@ -136,6 +143,7 @@ def ds2_proxy_post(http, make_headers, team_id, path, payload):
     body["data"]["attributes"]["teamId"] = team_id
     headers = make_headers()
     _set_header(headers, "Content-Type", "application/vnd.api+json")
+    _set_header(headers, "Accept", "application/vnd.api+json")
     _set_header(headers, "X-Requested-With", "XMLHttpRequest")
     r = http.post(SERVICES_ACCOUNT + path, headers=headers,
                   body=json.dumps(body).encode())

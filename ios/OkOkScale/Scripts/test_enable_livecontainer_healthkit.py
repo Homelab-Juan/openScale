@@ -245,6 +245,60 @@ class ReadOnlyGuarantees(unittest.TestCase):
         self.assertEqual(http.creates(), [])
         self.assertEqual(confirm_calls, [])
 
+    def test_proxy_helpers_override_plist_accept_and_content_type(self):
+        # Regression: BariStore base headers seed Accept/Content-Type
+        # as text/x-xml-plist; the v1 proxy must override BOTH to
+        # JSON:API or Apple answers 406 (observed live).
+        plist_headers = lambda: {  # noqa: E731 - fresh copy per call
+            "Content-Type": "text/x-xml-plist",
+            "Accept": "text/x-xml-plist",
+        }
+        http = FakeHTTP(ABSENT)
+        status, _p, _r = mod.ds2_proxy_get(
+            http, plist_headers, TEAM, mod.bundle_capabilities_path(APPID))
+        self.assertEqual(status, 200)
+        _u, headers, _b = http.calls[-1]
+        self.assertEqual(_header(headers, "Content-Type"), "application/vnd.api+json")
+        self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
+        self.assertEqual(_header(headers, "X-HTTP-Method-Override"), "GET")
+        self.assertEqual(_header(headers, "X-Requested-With"), "XMLHttpRequest")
+
+        http2 = FakeHTTP(ABSENT)
+        status2, _p2, _r2 = mod.ds2_proxy_post(
+            http2, plist_headers, TEAM, mod.BUNDLE_ID_CAPABILITIES_PATH,
+            mod.create_payload(APPID))
+        self.assertEqual(status2, 201)
+        _u2, headers2, body2 = http2.calls[-1]
+        self.assertEqual(_header(headers2, "Content-Type"), "application/vnd.api+json")
+        self.assertEqual(_header(headers2, "Accept"), "application/vnd.api+json")
+        self.assertEqual(_header(headers2, "X-Requested-With"), "XMLHttpRequest")
+        self.assertIsNone(_header(headers2, "X-HTTP-Method-Override"))
+        self.assertEqual(json.loads(body2)["data"]["attributes"]["teamId"], TEAM)
+
+    def test_run_flow_sends_jsonapi_accept(self):
+        # End-to-end through run(): even with plist-seeded base
+        # headers, every recorded request advertises JSON:API.
+        http = FakeHTTP(ABSENT)
+
+        def plist_headers():
+            return {"Content-Type": "text/x-xml-plist",
+                    "Accept": "text/x-xml-plist"}
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mod.run(make_args("--show-profile"), http, FakePortal(),
+                         make_headers=plist_headers,
+                         confirm_fn=lambda: "ENABLE",
+                         out=print,
+                         profile_inspector=lambda *a, **k: {
+                             "com.apple.developer.healthkit": False})
+        self.assertEqual(rc, 0)
+        self.assertTrue(http.calls)
+        for _u, headers, _b in http.calls:
+            self.assertEqual(_header(headers, "Accept"), "application/vnd.api+json")
+            self.assertEqual(_header(headers, "Content-Type"), "application/vnd.api+json")
+        self.assertEqual(http.creates(), [])
+
     def test_print_payload_offline(self):
         buf = io.StringIO()
         with redirect_stdout(buf):

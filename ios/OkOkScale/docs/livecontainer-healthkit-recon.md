@@ -499,3 +499,25 @@ before any prompt/mutation; web-session capability shape counts
 as present. All pass. The fixed script was **not** run against
 the live API in this milestone; no credentials were entered by
 the agent and `/tmp/opencode/baristore-state` was left intact.
+
+### 406 follow-up (second live `--show-profile` attempt)
+
+With the proxy transport in place, team selection passed but the
+capability list returned **HTTP 406 with an empty body**. Diagnosis
+(owner-reported, confirmed against BariStore source):
+`portal._headers()` starts from `gs.base_headers(False)`, which
+seeds `Accept: text/x-xml-plist` (and `Content-Type:
+text/x-xml-plist`) for QH65B2. The proxy helpers overrode
+Content-Type but inherited the plist `Accept`, so the JSON:API
+proxy request still advertised an XML-plist response preference —
+406 Not Acceptable. Fix (local to the two v1 proxy helpers only;
+QH65B2/global headers untouched): explicitly set
+`Accept: application/vnd.api+json` alongside Content-Type in both
+`ds2_proxy_get()` and `ds2_proxy_post()`. Mocked tests now assert
+both helpers send JSON:API Content-Type *and* Accept (seeded with
+plist defaults to prove the override), keep the teamId /
+method-override / payload assertions, and re-prove the read-only
+guarantees (14 tests total, all passing; no live run, no portal
+mutation in this milestone). Neither attempt reached any mutation
+endpoint: attempt 1 stopped at the 403 list failure, attempt 2 at
+the 406 list failure.
