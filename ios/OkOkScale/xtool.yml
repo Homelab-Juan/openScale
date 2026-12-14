@@ -1,6 +1,7 @@
 version: 1
 bundleID: com.juanr.okokscale
 infoPath: Info.plist
+entitlementsPath: App.entitlements
 iconPath: AppIcon.png
 resources:
   - Resources/AppIcon20x20@2x.png

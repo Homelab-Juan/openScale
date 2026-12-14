@@ -49,7 +49,7 @@ struct AppleHealthService {
             return .authorized
         case .sharingDenied:
             return .denied
-        case .shouldRequest:
+        case .notDetermined:
             return .notDetermined
         @unknown default:
             return .notDetermined
@@ -126,7 +126,7 @@ private extension AppleHealthMetric {
 private extension AppleHealthUnit {
     var hkUnit: HKUnit {
         switch self {
-        case .kilogram: return .kilogram()
+        case .kilogram: return .gramUnit(with: .kilo)
         case .percentFraction: return .percent()
         }
     }
