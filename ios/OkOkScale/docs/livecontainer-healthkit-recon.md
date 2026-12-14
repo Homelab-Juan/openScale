@@ -617,3 +617,30 @@ user-run read-only `--show-profile` probe (list + profile), then
 `--enable` only if the list succeeds. `/tmp` copy synced from the
 repo canonical script; findings from that probe should be
 appended here before any write.
+
+### ds2 probe result (user-run `--show-profile`, 2026-12-14)
+
+Success on transport: capability list returned **HTTP 200** via
+the xtool ds2 shape. Only capability present:
+`HDCBSXJV7T_APP_GROUPS` (web-session id-suffix shape, parsed
+correctly). **HEALTHKIT absent** — confirmed at capability level.
+The read-only profile download then succeeded and was
+independently re-parsed from the saved DER (SHA-256
+`745e6da1…b91`, CMS signer chain Apple Provisioning Profile
+Signing): profile `1a487e71-e72f-43cb-9640-e71c0827b1b5`, created
+2026-12-14 15:09:35, Team `FW3Q33UC49`, App ID name
+"LiveContainer", entitlements = app-groups (SideStore + AltStore
+groups with team suffixes), application-identifier, keychain
+`FW3Q33UC49.*`, get-task-allow, team — **no HealthKit keys**
+(profile-side absence now proven by fetch, matching the earlier
+signature-side device dump). The profile authorizes **all three**
+team certificates (SHA-1 `b798bcc1…`, `736b5226…`, and `057ff426…`
+= WW6R35H734): free-team profiles list every team cert, so the
+profile alone cannot identify LC's signer — corroboration remains
+SideStore `ALTCertificateID` (PJG2K86BF2) + serial visible in
+SideStore's certificate UI. Portal cert inventory from the same
+run: WW6R35H734 "Apple Development…", FKCZYY5UQV machine name
+"BariStore", PJG2K86BF2 machine name "iloader" — three coexisting
+identities, none revoked. **Gate passed:** transport proven,
+absence proven, asserts intact. Next: user-run `--enable`
+(single POST create + fresh-profile verification in-script).
