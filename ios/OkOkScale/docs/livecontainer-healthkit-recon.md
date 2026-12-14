@@ -521,3 +521,80 @@ guarantees (14 tests total, all passing; no live run, no portal
 mutation in this milestone). Neither attempt reached any mutation
 endpoint: attempt 1 stopped at the 403 list failure, attempt 2 at
 the 406 list failure.
+
+### 4100 discrepancy investigation (third attempt: membership error)
+
+Third live `--show-profile` attempt (proxy transport + Accept fix
+in place): SRP/2FA OK, team/App ID asserts OK, then the proxy GET
+returned **HTTP 403, resultCode 4100: "The selected team does not
+have a program membership that is eligible for this feature."**
+This appears to contradict the Dec 14 xtool result, so the
+original artifact was re-verified from raw bytes (read-only):
+
+**Raw profile re-parse** (`ios/OkOkScale/xtool/OkOkScale.ipa` →
+`embedded.mobileprovision`, `openssl smime` unwrap + plist parse;
+independent of xtool listings and of the code signature):
+
+| Field | HealthKit build (2026-12-14) | Baseline build (2026-12-13) |
+|---|---|---|
+| Profile UUID | `bd13e6e9-eb29-4980-ad54-677470db45b9` | `4853ec1f-3f60-4219-b2cb-bc37cc9f0aa1` |
+| Created / Expires | 2026-12-14 12:22:16Z / 2026-12-21 | 2026-12-13 16:51:30Z / 2026-12-20 |
+| TeamIdentifier / AppIdPrefix | `FW3Q33UC49` / `FW3Q33UC49` | identical |
+| application-identifier | `FW3Q33UC49.XTL-FW3Q33UC49.com.juanr.okokscale` | identical |
+| healthkit / background-delivery / access | `true` / `true` / `["health-records"]` | all absent |
+| DeveloperCertificate SHA-1 | `057ff426…b0364` (= WW6R35H734) | identical |
+| CMS signer chain | Apple iPhone OS Provisioning Profile Signing → Apple iPhone Certification Authority → Apple Root CA | same |
+
+**Verdict: the earlier conclusion was genuine.** The profile is
+Apple-CMS-signed, coherent (team, App ID `6BJGXNJY3W`, dates, cert,
+device all match the build), and the baseline contrast isolates
+the Dec 14 capability enable as the only delta. No mismatched
+profile, stale artifact, or parsing error: Apple *did* stamp the
+HealthKit trio for the XTL App ID under this free team. (LC's own
+profile has still never been fetched — each attempt aborted at the
+capability list before the profile step — and LC signature-side
+absence stands from device metadata.)
+
+**Explanation of the 4100:** xtool's proven Dec 14 flow does *not*
+use the services-account frontend. Its ds2 middleware
+(`DeveloperAPIXcodeAuthMiddleware`) targets
+`https://developerservices2.apple.com/services`, converts GET to
+POST+override with `teamId` **inside** `urlEncodedQueryParams`,
+injects `data.attributes.teamId` on POST, sends JSON:API
+Accept/Content-Type, `X-Apple-App-Info: com.apple.gs.xcode.auth`
+and anisette dict headers. Our script (following Fastlane) used
+the `developer.apple.com/services-account` frontend with teamId
+as a body sibling. The 4100 membership gate is therefore most
+consistently a **frontend/transport difference**, not account
+ineligibility: a CMS-signed profile from Apple itself refutes
+blanket ineligibility for this team/App-ID-channel. No per-App-ID
+approval mechanism for HEALTHKIT was found in any inspected
+implementation (xtool/fastlane/isideload/BariStore/SideSign) —
+capability creation is direct, with no approval step. Secondary
+observation (not proof of cause): the installed LC also lacks
+`kernel.increased-memory-limit` despite signers requesting it,
+so ds2 feature stamping on this membership is empirically
+inconsistent across paths and must be verified step by step.
+
+**Legitimate options (no action taken this milestone):**
+1. *Preferred:* retarget the script's v1 transport to the xtool
+   ds2 shape (developerservices2 base; teamId inside the encoded
+   query for GET; attributes.teamId for POST), re-prove read-only
+   listing with a user-run `--show-profile`, and only then
+   `--enable`. This mirrors the byte-level flow that produced
+   the genuine profile above.
+2. BariStore-style ds2 `PATCH /v1/bundleIds/{id}` capability
+   injection (proven shape for Increased Memory Limit) —
+   broader blast radius; not preferred for a first enable.
+3. Fallback probe to distinguish frontend-gating from a policy
+   change: read-only re-download of the XTL App ID profile
+   (`6BJGXNJY3W`) via QH65B2 — if it still carries the trio,
+   the grant persists and option 1 is the path; if not, Apple
+   changed terms after 2026-12-14 and HealthKit-on-free-team
+   must be re-evaluated. If option 1's read-only list also
+   returns 4100 on ds2, conclude membership gating on this
+   channel and leave LC as-is (no bypasses attempted).
+
+No portal writes, no credential use by the agent, and no script
+changes were made during this investigation; `/tmp/opencode/
+baristore-state` remains intact for the next user-run probe.
