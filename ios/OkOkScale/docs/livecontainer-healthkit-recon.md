@@ -736,6 +736,31 @@ setup. Capability/profile success still does not imply SideStore
 selected the profile or that the installed binary was re-signed
 with it — layers 3/4 remain as reported by the tool.
 
+### Live `--check` result (2026-12-14 16:25, user-run)
+
+Strong-tier discovery on the connected iPhone
+(`com.kdt.livecontainer.FW3Q33UC49`, v3.8.14), Portal App ID
+resolved dynamically (`HDCBSXJV7T`), capability list HTTP 200
+with HEALTHKIT enabled (id-suffix, full attributes), fresh
+profile `c4d5e329-c5e4-415a-b9c7-83f28f80344f` (saved as
+`livecontainer-healthkit-20261214T162537Z.mobileprovision`)
+validated check-by-check — **all PASS** (team, application-
+identifier, expiry 2026-12-21, healthkit trio, device
+authorized, three currently-valid certs incl. PJG2 serial
+`29961BB9…41D07`). Independently re-parsed from the saved DER
+on this host: identical contents. **Layer 4 flipped to PRESENT**
+(device-reported metadata entitlements now contain the HealthKit
+keys) — versus ABSENT in the post-refresh audit — i.e. the
+installed LC was re-signed with a HealthKit-bearing profile in
+between (consistent with the clear-assignment + reinstall
+recovery). Which exact profile UUID is embedded remains UNKNOWN
+(bundle extraction still unavailable on iOS 27); entitlement
+equivalence is established, UUID identity is not. LiveProcess's
+own signature remains uninspected (inference only). Final
+acceptance is now empirical: OkOkScale guest → enable Apple
+Health → real weigh-in → sample in Health app (expected source:
+LiveContainer) → trash-delete removes it → Recuerdos unaffected.
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via
