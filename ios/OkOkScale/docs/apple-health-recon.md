@@ -202,3 +202,36 @@ service, Settings UI, entitlement + signed build + independent
 profile/code-signature verification). Milestones 3–4 device steps
 follow once the iPhone is connected; no certificate revocation will
 be accepted at any point.
+
+## Results addendum (2026-12-14, after implementation)
+
+- `swift test` (Linux): **187 pass, 1 skipped** (11 new Apple Health
+  mapping/ledger tests). Recuerdos harness
+  `Scripts/health-sync-e2e.sh` against a real local server: **PASS**
+  (event delivered exactly once under response loss).
+- `xtool dev build --sign --ipa` (stdin closed, so any revocation
+  prompt would abort): completed; **both portal certificate serials
+  unchanged** afterwards — xtool reused WW6R35H734, no CSR, no revoke.
+- **Apple granted the free-team HealthKit entitlement.** New profile
+  `64HMUFD5UR` (UUID `bd13e6e9-eb29-4980-ad54-677470db45b9`, expires
+  2026-12-21) entitlements:
+  `com.apple.developer.healthkit=true`,
+  `com.apple.developer.healthkit.background-delivery=true`,
+  `com.apple.developer.healthkit.access=["health-records"]`, plus the
+  usual application-identifier/team/get-task-allow/keychain keys.
+  Certificate SHA-1 `057ff426…b0364` (= WW6R35H734); device included.
+- Code-signature entitlements of the signed executable contain
+  `com.apple.developer.healthkit=true` in both XML and DER blobs
+  (the DER blob also proves the binary links HealthKit). The
+  background-delivery-companion key is dropped by xtool's free-team
+  filter (issue #484) and is not used.
+- `Scripts/verify-ipa-healthkit.py` (committed): baseline pre-change
+  IPA fails all checks (exit 1); new IPA passes 4/4 including the
+  `--cert-der` signing-certificate match.
+- **Still pending (manual, phone + scale required):** on-device
+  authorization + real weigh-in appearing in Apple Health (Milestone
+  3), and BariStore/SideStore `.p12`-import + profile-only refresh
+  with a post-refresh HealthKit write (Milestone 4). Exact steps are
+  in the README's Apple Health section. Recurring-refresh
+  compatibility is **not** claimed until that post-refresh write
+  succeeds.

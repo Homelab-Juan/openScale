@@ -63,12 +63,13 @@ the one verified to build):
 Unit tests (parser + composition math, pure Swift, no hardware):
 
 ```sh
-swift test   # 166 tests (1 env-gated E2E skip without the harness):
+swift test   # 187 tests (1 env-gated E2E skip without the harness):
              # Kotlin test vectors incl. a real BENBO capture, synthetic
              # V20/V11/VF0 frames, OkOkV2Lib cross-checks,
              # MeasurementHistoryStore migration/corruption/atomicity tests,
              # finalization-latch/capture/payload (GV mirror) tests,
-             # device-slot/pairing/Keychain-protocol tests, and the M10.8
+             # Apple Health mapping/ledger tests, device-slot/pairing/
+             # Keychain-protocol tests, and the M10.8
              # paired-identity/outbox/sender/reconciliation suites.
              # Scripts/health-sync-e2e.sh runs the real-server E2E test.
 ```
@@ -143,6 +144,110 @@ rows show honest per-measurement sync states; synced rows are
 preserved locally because device credentials cannot delete server
 events. `Scripts/health-sync-e2e.sh` proves the full loop against
 a real Recuerdos server with response-loss injection.
+
+## Apple Health (HealthKit) export — experimental, free-team
+
+Separate from the Recuerdos server sync above (that section is the
+application-server integration; this is Apple's on-device HealthKit).
+Opt-in in **Settings → Apple Health**: turning the toggle on requests
+**write-only** HealthKit authorization — no health data is ever read
+back. Each weigh-in is exported only after `MeasurementFinalizer` has
+committed it to local history, with its original capture timestamp,
+and failures retry on the next launch/foreground without ever
+affecting the saved weigh-in or Recuerdos sync. There is **no
+backfill**: history from before enabling is never exported.
+
+Supported metrics (standard `HKQuantityTypeIdentifier`s only):
+
+| Metric | HealthKit type | Value written |
+|---|---|---|
+| Weight | `bodyMass` | kilograms |
+| Body fat | `bodyFatPercentage` | fraction for `HKUnit.percent()` — 21.5% is written as `0.215` |
+| Lean body mass | `leanBodyMass` | kilograms |
+
+Bone mass is **not** exported: HealthKit has no standard quantity
+type for it, and none is invented. Duplicate protection is layered:
+a persisted export ledger filters retries locally, and every sample
+carries `HKMetadataKeySyncIdentifier` + an equal sync version (plus
+the measurement UUID as `HKMetadataKeyExternalUUID`) so HealthKit
+itself will not duplicate a retry. Permissions: the
+`NSHealthUpdateUsageDescription` string in `Info.plist` plus the
+share-only prompt. If access is denied or revoked, the Settings card
+says so and points at Health app → profile → Apps → OkOkScale.
+
+Signing: `App.entitlements` declares `com.apple.developer.healthkit`,
+wired via `entitlementsPath:` in `xtool.yml`. Build and verify the
+*signed output* (not just xtool's exit code):
+
+```sh
+xtool dev build --sign --ipa
+python3 Scripts/verify-ipa-healthkit.py xtool/OkOkScale.ipa
+# -> checks the embedded profile AND the code-signature entitlements
+#    (XML + DER), the usage description, and (with --cert-der) that
+#    the profile authorizes the expected signing certificate.
+```
+
+Verified 2026-12-14 on the free Personal Team: **Apple granted the
+entitlement.** The new profile (UUID `bd13e6e9-…`, expires 2026-12-21)
+contains `com.apple.developer.healthkit: true` (Apple also stamps
+`background-delivery` and `health-records` access keys at profile
+level; the binary itself carries only `com.apple.developer.healthkit`
+because xtool's free-team filter drops the background-delivery key —
+known xtool issue #484, unused here since there is no background
+delivery). The code signature carries the same entitlement, the
+profile authorizes the existing xtool certificate (both portal
+certificate serials were verified unchanged across the build — no
+revocation, no new CSR), and the bundle id is
+`XTL-FW3Q33UC49.com.juanr.okokscale`. Full recon + evidence in
+[`docs/apple-health-recon.md`](docs/apple-health-recon.md).
+
+Install: `xtool install xtool/OkOkScale.ipa` with the iPhone connected
+(USB or network), or sideload the IPA as usual. On-device validation
+still pending (the phone was not connected during the build session):
+enable Apple Health in Settings, grant write access, weigh in, and
+confirm the sample in the Health app — correct weight and date, no
+duplicates across repeated final frames, Recuerdos sync unaffected.
+
+### BariStore / SideStore 7-day refresh (source-verified, device-pending)
+
+Recon findings (see the recon doc for detail): BariStore has no
+HealthKit-specific code — it copies entitlements verbatim from
+Apple's profile, reuses existing App IDs, and "Refresh all" is
+**profile-only** (misagent installs fresh profiles, nothing is
+re-signed) when the app was signed with the certificate BariStore
+holds. It never revokes a certificate automatically, and it can
+import (adopt) an existing `.p12` certificate+key. SideStore ≥0.6.2
+likewise supports `.p12` import/export. The continuity requirement
+is therefore: **import xtool's certificate first**, so refreshes are
+profile-only and the xtool-signed code-signature entitlements (with
+HealthKit) survive; fresh profiles keep HealthKit as long as the
+App ID retains the capability xtool enabled.
+
+Planned manual procedure — **not yet device-validated**:
+
+1. Export xtool's identity as a `.p12` from
+   `~/.config/xtool/data/<TEAMID>` (certificate + PEM key as stored
+   by xtool) with OpenSSL, on this machine only; never commit it.
+   Verify the `.p12` certificate serial matches the portal's
+   `xtool ds certificates list` entry before transferring it.
+2. In BariStore (Options → Apple ID → Certificates → Import) or
+   SideStore (Settings → import certificate), import the `.p12`
+   *before* signing in/creating any identity there. **Decline any
+   prompt to revoke or replace a certificate** — stop and check
+   serials instead.
+3. Install/refresh OkOkScale under its existing App ID
+   (`XTL-<TEAM>.com.juanr.okokscale`); never let a tool mint a
+   replacement App ID for it in this test.
+4. Run an immediate manual refresh (don't wait 7 days), then confirm
+   the refreshed profile still lists `com.apple.developer.healthkit`
+   and weigh in again: a new sample in the Health app after refresh
+   is the acceptance test. Until that passes, recurring-refresh
+   compatibility must be treated as unproven.
+
+Free-team limits to keep in mind: profile expires after 7 days
+(refresh above), 3 sideloaded apps at a time, 10 new App IDs per
+7 days. Certificate slots are the scarce resource — xtool, BariStore
+and SideStore must share the one imported identity above.
 
 ## Known limitations / TODO
 
