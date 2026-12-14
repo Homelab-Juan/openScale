@@ -140,9 +140,11 @@ sending it. Captures made while unpaired stay local-only, and
 legacy history is never uploaded. Delivery is foreground +
 reachability driven (no background guarantee — crashing or
 force-quitting can delay, never lose, a queued weigh-in). History
-rows show honest per-measurement sync states; synced rows are
-preserved locally because device credentials cannot delete server
-events. `Scripts/health-sync-e2e.sh` proves the full loop against
+rows show honest per-measurement sync states. Synced rows can be
+deleted on this device (and from Apple Health) by explicit owner
+choice — the Recuerdos server copy is left orphaned, since device
+credentials cannot delete server events; delete it in Recuerdos
+itself if wanted. `Scripts/health-sync-e2e.sh` proves the full loop against
 a real Recuerdos server with response-loss injection.
 
 ## Apple Health (HealthKit) export — experimental, free-team
@@ -162,8 +164,11 @@ Recuerdos sync. There is **no backfill**: history from before
 enabling is never exported. **Deleting a weigh-in in History also
 deletes its Apple Health samples** (attempted first; if removal
 cannot be verified, deletion is refused and the row is kept so you
-can fix Health access and retry). As before, weigh-ins already
-synced to Recuerdos cannot be deleted locally at all.
+can fix Health access and retry). Weigh-ins already synced to
+Recuerdos can also be deleted this way (owner choice): the local
+row and Apple Health samples go, and the Recuerdos server copy is
+left orphaned — delete it in Recuerdos itself if you want it gone
+there too (device credentials cannot delete server events).
 
 Supported metrics (standard `HKQuantityTypeIdentifier`s only):
 
