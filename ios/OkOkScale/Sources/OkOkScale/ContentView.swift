@@ -536,20 +536,24 @@ struct ContentView: View {
                         }
                         Text(model.displayUnit.format(measurement.weightKg))
                             .font(.headline)
-                        if status == .synced {
-                            // Synced rows are preserved locally (see
-                            // AppModel.deleteMeasurement): deleting
-                            // here must never imply server deletion.
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                                .accessibilityLabel("Synced to Recuerdos")
-                        } else {
+                        // Every row is deletable locally (and from
+                        // Apple Health); a synced row keeps its
+                        // checkmark, and its Recuerdos server copy
+                        // is left orphaned by owner choice (see
+                        // AppModel.deleteMeasurement).
+                        HStack(spacing: 8) {
+                            if status == .synced {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(.green)
+                                    .accessibilityLabel("Synced to Recuerdos")
+                            }
                             Button(role: .destructive) {
                                 model.deleteMeasurement(measurement)
                             } label: {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
+                            .accessibilityLabel("Delete weigh-in")
                         }
                     }
                     .padding(.vertical, 2)

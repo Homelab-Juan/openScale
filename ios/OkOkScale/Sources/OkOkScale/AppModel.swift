@@ -631,12 +631,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Sync-aware deletion (M10.8 Slice H):
-    /// - A delivered (synced) row is **never** deleted locally: the
-    ///   server copy cannot be deleted with a device credential,
-    ///   and removing the local row would falsely imply remote
-    ///   deletion. Owner-authorized tombstoning is a future
-    ///   session-authenticated Recuerdos capability.
+    /// Sync-aware deletion (M10.8 Slice H, owner decision
+    /// 2026-12-14 superseding the delivered-row refusal):
+    /// - A delivered (synced) row **may** be deleted locally and
+    ///   from Apple Health. Its Recuerdos server copy is left
+    ///   orphaned ("trash") by explicit owner choice — device
+    ///   credentials cannot delete server events; delete it in
+    ///   Recuerdos itself if wanted. The delivered receipt stays
+    ///   in the outbox as history; with the local row gone,
+    ///   reconciliation cannot resurrect it.
     /// - A queued row is discarded from the outbox first (durable
     ///   receipt), so reconciliation can never resurrect it; only
     ///   then is the local row removed. If the discard cannot be
@@ -672,11 +675,8 @@ final class AppModel: ObservableObject {
             refreshOutboxDiagnostics()
             return
         }
-        if let receipt = fresh.receipt(eventId: measurement.id.uuidString),
-           receipt.terminalState == .delivered {
-            syncMessage = "This weigh-in is already synced to Recuerdos, so it stays here as well — deleting it on this device would not delete it on the server."
-            return
-        }
+        // Delivered rows delete like any other (owner accepts the
+        // orphaned Recuerdos server copy — see doc comment above).
         // Apple Health removal first: refusing here leaves every
         // store untouched, so the user can fix access and retry.
         guard await deleteFromAppleHealthIfNeeded(measurement) else { return }
