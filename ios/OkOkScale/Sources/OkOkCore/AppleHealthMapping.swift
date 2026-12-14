@@ -186,6 +186,20 @@ public struct AppleHealthExportLedger: Equatable, Sendable {
         contains(measurementID: spec.measurementID, metric: spec.metric)
     }
 
+    /// True when any metric for this measurement is recorded.
+    public func contains(measurementID: UUID) -> Bool {
+        AppleHealthMetric.allCases.contains { contains(measurementID: measurementID, metric: $0) }
+    }
+
+    /// Forget every metric for one measurement (after its samples
+    /// were deleted from HealthKit, or its local row is deleted
+    /// without any export). Other measurements are untouched.
+    public mutating func removeAll(measurementID: UUID) {
+        for metric in AppleHealthMetric.allCases {
+            exportedKeys.remove(Self.key(measurementID: measurementID, metric: metric))
+        }
+    }
+
     /// Record a successful export. Idempotent: marking twice is a
     /// no-op, because a partially-failed batch may be retried.
     public mutating func markExported(_ spec: AppleHealthSampleSpec) {

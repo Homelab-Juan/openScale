@@ -197,6 +197,31 @@ final class AppleHealthMappingTests: XCTestCase {
         XCTAssertEqual(restored.pendingSpecs(for: other).count, 1)
     }
 
+    func testLedgerRemoveAllClearsOnlyThatMeasurement() {
+        let specs = AppleHealthMapping.specs(for: measurement(composition: composition()))
+        var ledger = AppleHealthExportLedger()
+        ledger.markExported(specs)
+        let otherID = UUID()
+        let other = OkOkMeasurement(
+            id: otherID, date: fixedDate,
+            reading: OkOkReading(variant: .c0, companyID: 0x4AC0, weightKg: 80,
+                                 impedanceOhm: nil, isFinal: true),
+            composition: nil)
+        ledger.markExported(AppleHealthMapping.specs(for: other))
+
+        XCTAssertTrue(ledger.contains(measurementID: measurementID))
+        ledger.removeAll(measurementID: measurementID)
+        XCTAssertFalse(ledger.contains(measurementID: measurementID))
+        XCTAssertTrue(ledger.pendingSpecs(for: measurement(composition: composition())).count == 3)
+        // The other measurement's export record survives untouched.
+        XCTAssertTrue(ledger.contains(measurementID: otherID))
+        XCTAssertEqual(ledger.persistedKeys.count, 1)
+
+        // Removing again (retry after a partial failure) is a no-op.
+        ledger.removeAll(measurementID: measurementID)
+        XCTAssertEqual(ledger.persistedKeys.count, 1)
+    }
+
     func testLedgerPendingForMeasurementSkipsFullyExportedMeasurement() {
         // The repeated-final-frame scenario at the mapping layer:
         // finalizing once exports every spec; any later export

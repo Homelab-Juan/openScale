@@ -56,10 +56,12 @@ struct AppleHealthService {
         }
     }
 
-    /// Ask for **write-only** access to the mapped metrics. Nothing
-    /// is ever requested for reading (`read: []`), and no unrelated
-    /// types are listed. Returns the resulting share status (the
-    /// completion's `success` only means the prompt finished).
+    /// Ask for access to the mapped metrics only: write (share) for
+    /// export, plus read of those same types so a deleted weigh-in's
+    /// samples can be found and removed from HealthKit again (the
+    /// app never reads health data for display or export decisions).
+    /// Returns the resulting share status (the completion's
+    /// `success` only means the prompt finished).
     func requestAuthorization() async -> AppleHealthShareStatus {
         guard Self.isAvailable else { return .unavailable }
         let types = Set(
@@ -69,11 +71,39 @@ struct AppleHealthService {
         guard !types.isEmpty else { return .unavailable }
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            HKHealthStore().requestAuthorization(toShare: types, read: []) { _, _ in
+            HKHealthStore().requestAuthorization(toShare: types, read: types) { _, _ in
                 continuation.resume()
             }
         }
         return shareStatus()
+    }
+
+    /// Delete this app's samples for one measurement, matched by
+    /// the `HKMetadataKeyExternalUUID` written at export time.
+    /// Returns the total number of samples deleted across metrics.
+    /// HealthKit only deletes objects this app previously saved.
+    func deleteSamples(externalUUID: String, metrics: [AppleHealthMetric]) async throws -> Int {
+        guard Self.isAvailable else { throw AppleHealthServiceError.healthDataUnavailable }
+        var total = 0
+        for metric in metrics {
+            guard let type = HKObjectType.quantityType(forIdentifier: metric.identifier)
+            else { throw AppleHealthServiceError.unsupportedMetric }
+            let predicate = HKQuery.predicateForObjects(
+                withMetadataKey: HKMetadataKeyExternalUUID,
+                allowedValues: [externalUUID])
+            total += try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int, Error>) in
+                HKHealthStore().deleteObjects(of: type, predicate: predicate) { success, deletedCount, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else if success {
+                        continuation.resume(returning: deletedCount)
+                    } else {
+                        continuation.resume(throwing: AppleHealthServiceError.saveFailed)
+                    }
+                }
+            }
+        }
+        return total
     }
 
     /// Save all specs as quantity samples in one batch. Each sample
@@ -143,6 +173,10 @@ struct AppleHealthService {
     func requestAuthorization() async -> AppleHealthShareStatus { .unavailable }
 
     func save(_ specs: [AppleHealthSampleSpec]) async throws {
+        throw AppleHealthServiceError.healthDataUnavailable
+    }
+
+    func deleteSamples(externalUUID: String, metrics: [AppleHealthMetric]) async throws -> Int {
         throw AppleHealthServiceError.healthDataUnavailable
     }
 }

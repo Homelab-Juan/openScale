@@ -534,6 +534,44 @@ final class AppModel: ObservableObject {
             appleHealthPendingIDs.map(\.uuidString), forKey: Self.appleHealthPendingKey)
     }
 
+    private func persistAppleHealthLedger() {
+        UserDefaults.standard.set(
+            appleHealthLedger.persistedKeys, forKey: Self.appleHealthLedgerKey)
+    }
+
+    /// Delete this measurement's Apple Health samples (matched by
+    /// the external UUID written at export). Returns false — with
+    /// `appleHealthMessage` set and the caller refusing deletion —
+    /// when samples were exported but removal cannot be verified
+    /// (unavailable, denied, or zero found while the ledger says
+    /// exported). Never-exported measurements (or export never
+    /// enabled) skip HealthKit entirely. On success the ledger and
+    /// pending entries for the measurement are cleared.
+    private func deleteFromAppleHealthIfNeeded(_ measurement: OkOkMeasurement) async -> Bool {
+        let specs = AppleHealthMapping.specs(for: measurement)
+        let exported = appleHealthLedger.contains(measurementID: measurement.id)
+        guard !specs.isEmpty, exported || appleHealthEnabled else { return true }
+        refreshAppleHealthStatus()
+        do {
+            let deleted = try await appleHealthService.deleteSamples(
+                externalUUID: measurement.id.uuidString,
+                metrics: specs.map(\.metric))
+            if exported && deleted == 0 {
+                appleHealthMessage = "Apple Health still holds this weigh-in but it couldn't be removed — check OkOkScale's access in the Health app (your profile → Apps → OkOkScale), then delete again. The weigh-in was kept."
+                return false
+            }
+            appleHealthLedger.removeAll(measurementID: measurement.id)
+            persistAppleHealthLedger()
+            appleHealthPendingIDs.remove(measurement.id)
+            persistAppleHealthPending()
+            appleHealthMessage = nil
+            return true
+        } catch {
+            appleHealthMessage = "This weigh-in couldn't be deleted from Apple Health, so it was kept on this device. Check OkOkScale's access in the Health app (your profile → Apps → OkOkScale), then delete again."
+            return false
+        }
+    }
+
     /// Capture inputs frozen at finalization: current profile values,
     /// configured-vs-fabricated status, explicitly-set display unit
     /// (U-56; a kg fallback is not an explicit choice), device slot,
@@ -605,7 +643,20 @@ final class AppModel: ObservableObject {
     ///   persisted, deletion is refused rather than orphaning a
     ///   queue entry the user asked to delete.
     /// - Local-only/legacy rows delete as before.
+    /// - Apple Health: when the weigh-in was exported (ledger) or
+    ///   export is enabled, its HealthKit samples are deleted
+    ///   *first* (matched by external UUID); if that cannot be
+    ///   verified, deletion is refused and the row stays — mirroring
+    ///   the outbox-discard refusal. A retry is idempotent: samples
+    ///   already gone delete as zero-found success when the ledger
+    ///   is already clear.
     func deleteMeasurement(_ measurement: OkOkMeasurement) {
+        Task { @MainActor [weak self] in
+            await self?.deleteMeasurementConfirmed(measurement)
+        }
+    }
+
+    private func deleteMeasurementConfirmed(_ measurement: OkOkMeasurement) async {
         // Decide from a FRESH load, never the cached snapshot: if
         // the queue cannot be read, refuse deletion entirely
         // rather than deleting the row while its entry survives
@@ -626,6 +677,9 @@ final class AppModel: ObservableObject {
             syncMessage = "This weigh-in is already synced to Recuerdos, so it stays here as well — deleting it on this device would not delete it on the server."
             return
         }
+        // Apple Health removal first: refusing here leaves every
+        // store untouched, so the user can fix access and retry.
+        guard await deleteFromAppleHealthIfNeeded(measurement) else { return }
         if fresh.entry(eventId: measurement.id.uuidString) != nil {
             do {
                 _ = try outboxStore.discard(eventId: measurement.id.uuidString, atMs: Self.nowMs())
