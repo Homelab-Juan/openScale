@@ -278,3 +278,164 @@ Consequences:
   + portal cert serials + fresh profile entitlements/cert SHA-1s)
   so LC’s actual signer and profile-side healthkit absence are
   established before any write.
+
+## Host refresh corrected — embedded SideStore DOES refresh LiveContainer
+
+The M5 assertion above ("embedded SideStore cannot refresh its own
+host") is **withdrawn**. Official docs
+(livecontainer.github.io/docs/installation/lc_sidestore) state the
+built-in SideStore refreshes LiveContainer itself and other apps,
+Method 3 documents installing LC+SideStore from a standalone
+SideStore as an in-place upgrade ("Keep All Extensions (Use Main
+Profile)", data preserved; standalone SideStore then removable),
+and the setup flow is: log in inside built-in SideStore → Refresh
+All → LC Settings → "Import Certificate from SideStore" (button
+flips to "Remove Certificate"; JIT-Less diagnose verifies). The
+implementation (LiveContainer `SideStoreSupport/`, cloned) matches:
+
+- `RefreshHandler` (in the LC host process) launches the built-in
+  SideStore **inside the LiveProcess appex** via `NSExtensionItem`
+  (`"builtinSideStore"`, security bookmark to
+  `LC_HOME/Documents/SideStore`, anonymous XPC listener for
+  progress), then calls the real SideStore
+  `RefreshAllAppsIntent` (mangled type resolved at runtime,
+  `SideStoreClient.swift`). Widget/shortcut refreshes take the
+  same path; LC's own auto-refresh shortcut replaces standalone
+  SideStore's.
+- Identity spoofing (`SideStoreHooks.m`): embedded SideStore is
+  hooked to report bundle id `com.kdt.livecontainer`
+  (`appbundleIdentifier`/`storeAppBundleIdentifier`),
+  `activeBundle` = the LC bundle, app group =
+  `LCSharedUtils.appGroupID`, and its source URL is replaced with
+  LC's `apps_ss_lc.json`. The embedded store therefore tracks and
+  refreshes the host bundle id as one of its apps: fetch fresh
+  profile (its own portal login), re-sign the host bundle with the
+  imported certificate, install over the host via device services
+  reached from LiveProcess. Install-over same bundle id preserves
+  the app container/data (no uninstall involved).
+- Certificate for embedded signing comes from the import step
+  (standalone SideStore's certificate, via LC Settings; fallback:
+  export `.p12` from built-in SideStore settings and import it in
+  LC Settings — docs troubleshooting). It is *not* sufficient that
+  standalone SideStore holds a cert; LC must have imported it.
+
+**Safest refresh path for this chain** (iLoader → standalone
+SideStore → LC + embedded SideStore → OkOkScale guest): guest
+apps refresh from embedded SideStore; the LC host refreshes from
+embedded SideStore ("Refresh All" inside built-in SideStore, or
+LC's auto-refresh shortcut); standalone SideStore is only the
+bootstrap/migration signer and a fallback; iLoader is never used
+for LC. Mechanism is source+docs verified; the M5 acceptance test
+(post-refresh weigh-in) is still required before claiming
+durability.
+
+## Release-IPA entitlement verification (Mach-O ground truth)
+
+Downloaded `LiveContainer+SideStore.ipa` assets (nightly
+`3.8.15` — the installed version string is a nightly build; no
+stable `3.8.15` tag exists — and stable `3.8.0`) and parsed the
+embedded code-signature entitlement blobs (XML + DER) directly:
+
+| Executable | healthkit | healthkit.access | healthkit.background-delivery |
+|---|---|---|---|
+| nightly main `LiveContainer` | `true` | `["health-records"]` | `true` |
+| nightly `LiveProcess.appex` | `true` | `["health-records"]` | `true` |
+| stable 3.8.0 main + LiveProcess | identical | identical | identical |
+
+Release binaries carry a placeholder team (`AAAAA11111`) and an
+**empty CMS blob** (no signer certificate) — entitlements are
+real, signer is dummy. SideSign simulation with the pinned
+commit `752d1ef6…` filter (`profile ∩ original-app`, pinned code
+verified identical to main) and a proposed HEALTHKIT-enabled
+profile (modeled on the verified xtool free-team profile, mapped
+to LC identifiers) yields, for **both** executables: healthkit
+`t​rue`, access `["health-records"]`, background-delivery `true`
+(SideStore pipeline preserves it — unlike xtool's free filter),
+128 rewritten keychain groups
+(`FW3Q33UC49.com.kdt.livecontainer.shared[.N]`), plus
+application-identifier/team/get-task-allow. **No fallback needed**:
+the originals contain the keys, so the profile alone suffices
+once the capability is enabled. (Had they been absent, SideSign
+would drop them and an entitlement-injecting signer such as
+Impactor — whose LC docs note it "automatically adds … HealthKit
+related entitlements" — would be the alternative; not required
+here.)
+
+## Signer identification status
+
+Profile `DeveloperCertificates` authorizes certificates; it does
+not by itself prove which signed the installed binary. Attempted
+definitive extraction: `ideviceinstaller --archive
+com.kdt.livecontainer.FW3Q33UC49 -o app_only` (non-destructive
+copy) — first attempt hit a momentary disconnect ("No device
+found"); second attempt with the phone reconnected failed
+"UnknownCommand" in both `app_only` and full modes
+(`lookup_archives` returns -42): iOS 27's installation_proxy no
+longer offers archive here, so the installed binary's CMS signer
+serial cannot be extracted with stock libimobiledevice tooling.
+Corroboration chain instead: (1) SideStore device metadata
+`ALTCertificateID` =
+PJG2K86BF2 serial (its active signing identity); (2) fetched LC
+profile's certificate list (M2 `--show-profile` output);
+(3) user-visible serial in SideStore → Settings/Certificates and
+LC Settings after import. All three must agree before M3; if the
+profile lists multiple certs, (1)+(3) disambiguate. Sufficient
+operational evidence; byte-level CMS extraction would need a
+tunnel-capable tool not present on this host.
+
+## Portal helper script audit (`--show-profile`, read-only)
+
+`/tmp/opencode/enable-livecontainer-healthkit.py` audited line by
+line (BariStore client code in `/tmp/opencode/baristore-src`):
+
+**Destinations/requests** (fresh-login path):
+1. `GET https://servers.sidestore.io/servers.json` (live anisette
+   server list; failure tolerated).
+2. `POST https://{anisette-server}/v3/get_headers` (+ provisioning
+   when needed) — servers: the iLoader/SideStore public list
+   (e.g. ani3.stikstore.app, ani.iloader.app, ani.jkcoxson.com).
+   Sends only a random device identifier + ADI blob; the server
+   never sees the Apple ID email or password.
+3. `GET https://gsa.apple.com/grandslam/GsService2/lookup`
+   (URL bag), then SRP `init`/`complete` POSTs to the bag's
+   gsService URL: password → SHA-256 → PBKDF2(salt) → SRP proof;
+   only public values + proof leave the machine.
+4. Only if 2FA is demanded: `GET https://gsa.apple.com/auth`
+   (ways), code-send (`trustedDeviceSecondaryAuth` bag URL or
+   `PUT /auth/verify/phone`), code-submit (`validateCode` bag URL
+   or `POST /auth/verify/phone/securitycode`). The code is entered
+   via stdin prompt, held in memory, never logged.
+5. `POST` gsService `apptokens` (Xcode token exchange, in memory).
+6. Portal (QH65B2 plist API, anisette portal headers):
+   `listTeams`, `listAppIds`, `listAllDevelopmentCerts`,
+   `downloadTeamProvisioningProfile` — all reads, except the last
+   mints/renews an ephemeral LIMITED profile server-side per call
+   (does not alter the installed app or any identity).
+7. `GET /v1/bundleIds/{id}/bundleIdCapabilities` (ds2 JSON).
+
+**Secrets handling:** password via `getpass`, deleted after login;
+no `print`/`log()` of password, code, SRP secrets, or tokens
+(audited — log lines carry statuses/counts/hostnames only). Fresh
+login does **not** call `account.save()` (that exists only in
+BariStore's own app/restore flows): session tokens stay in memory
+and die with the process. (`account.plist` at gsa.py:240 is
+unreachable from this script.)
+
+**Written under `$BARISTORE_HOME`** (run it pointed at /tmp as
+instructed; `write_private` = 0600, atomic):
+- `anisette-server` — server/claim/client_info/user-agent (no secrets)
+- `anisette-{host}-{kindhash}.plist` — random keychain identifier
+  + ADI provisioning blob (anisette device identity, not account
+  credentials)
+- `baristore.log` — timestamped status lines (no credentials/codes)
+
+**Mutations in `--show-profile`: none** to certificates, App IDs,
+groups, or devices (no CSR/revoke/add/delete endpoints exist in
+the script). `--enable` remains unused pending your review; it
+would add exactly one POST (capability create) after a typed
+`ENABLE` confirmation, using the xtool-verified payload.
+
+Recommendation: run with `BARISTORE_HOME=/tmp/opencode/baristore-state`
+as documented, and delete that directory after Milestone 2
+completes (it holds anisette identity blobs; harmless but useless
+afterwards). Never copy it into the repository.
