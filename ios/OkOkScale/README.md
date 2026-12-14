@@ -63,7 +63,7 @@ the one verified to build):
 Unit tests (parser + composition math, pure Swift, no hardware):
 
 ```sh
-swift test   # 187 tests (1 env-gated E2E skip without the harness):
+swift test   # 188 tests (1 env-gated E2E skip without the harness):
              # Kotlin test vectors incl. a real BENBO capture, synthetic
              # V20/V11/VF0 frames, OkOkV2Lib cross-checks,
              # MeasurementHistoryStore migration/corruption/atomicity tests,
@@ -150,12 +150,20 @@ a real Recuerdos server with response-loss injection.
 Separate from the Recuerdos server sync above (that section is the
 application-server integration; this is Apple's on-device HealthKit).
 Opt-in in **Settings → Apple Health**: turning the toggle on requests
-**write-only** HealthKit authorization — no health data is ever read
-back. Each weigh-in is exported only after `MeasurementFinalizer` has
-committed it to local history, with its original capture timestamp,
-and failures retry on the next launch/foreground without ever
-affecting the saved weigh-in or Recuerdos sync. There is **no
-backfill**: history from before enabling is never exported.
+write authorization for the mapped types plus read of those same
+types — read is used only to find this app's own samples (matched by
+the measurement UUID stored as external-UUID metadata) when a
+weigh-in is deleted; no health data is ever displayed or used for
+export decisions. Each weigh-in is exported only after
+`MeasurementFinalizer` has committed it to local history, with its
+original capture timestamp, and failures retry on the next
+launch/foreground without ever affecting the saved weigh-in or
+Recuerdos sync. There is **no backfill**: history from before
+enabling is never exported. **Deleting a weigh-in in History also
+deletes its Apple Health samples** (attempted first; if removal
+cannot be verified, deletion is refused and the row is kept so you
+can fix Health access and retry). As before, weigh-ins already
+synced to Recuerdos cannot be deleted locally at all.
 
 Supported metrics (standard `HKQuantityTypeIdentifier`s only):
 
