@@ -667,6 +667,55 @@ proceed to the guest weigh-in test. No further portal writes are
 needed for HealthKit: the capability is enabled and stays enabled
 across SideStore operations.
 
+## Dynamic discovery tool + SideStore stale-profile lifecycle
+
+`Scripts/enable-livecontainer-healthkit.py` was rebuilt as a
+read-only discovery/verification tool (capability-creation path
+removed entirely — no create/cert/App-ID endpoints exist in the
+file): `--discover` (device/IPA identity, no Apple login) and
+`--check` (default: discovery → exact Portal App ID resolution by
+signed bundle id, no hardcoded record id → capability list →
+fresh profile download → per-check validation). Identity sources
+(device metadata tiers: ALTBundleIdentifier + signed id = strong,
+signed id = medium, unsigned id = weak; `--ipa` Info.plist;
+`--bundle-id`) are compared and conflicts abort. Profile output
+refuses to overwrite without `--overwrite`. Every run reports the
+four layers separately (capability / profile / SideStore selection
+= UNKNOWN from host / installed signature = device-reported
+metadata), and overall PASS requires every required check PASS.
+28 mocked tests cover discovery ambiguity, fallbacks, conflicts,
+dynamic resolution, expired/missing-entitlement/cert profiles,
+overwrite refusal, and mutation-freedom. Live device discovery
+was not re-run for this change (phone disconnected during the
+milestone; offline fallback + mocked paths verified).
+
+**Stale assigned-profile lifecycle (SideStore source-traced):**
+assignments (`assignedAppProvisioningProfiles` → profile files)
+are created when the user picks a custom profile (customization
+picker) and are then *self-perpetuated*: every install re-assigns
+the override (`InstallAppOperation`), and both pipelines load it
+via `UpdateAppCertificateOperation` before fetching, with
+`FetchProvisioningProfilesOperation` returning the override
+*instead of downloading fresh*. `getAssignedProfile` performs
+**no expiry check** (`isProfileReadyToSign` is only used to label
+the picker UI), so an expired assigned profile is reused
+indefinitely — profile-only refreshes reinstall its data, full
+installs re-sign with it. Fresh-fetch installs without an
+assignment do **not** create one, and choosing "Default
+(Automatic Team Profile)" in the picker does not clear a stored
+assignment (the certificate operation reloads it). Reliable
+manual recovery (no database edits): **delete the stale profile**
+in SideStore → Settings → Advanced → Provisioning Profiles
+(`deleteProfile` also clears assignments pointing to it), back up
+LC data, reinstall LC from the SideStore source, then verify with
+`--check` + a device metadata dump. After that one-time clear,
+ordinary refreshes/installs always fetch fresh profiles, so a
+future missed renewal does not reintroduce the stale loop —
+unless a custom profile is assigned again. This helper cannot
+inspect or clear the on-device assignment (no host access to
+SideStore's database); layer 3 therefore always reports UNKNOWN
+here and must be confirmed in the SideStore UI.
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via
