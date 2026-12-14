@@ -2,16 +2,17 @@
 """Discover LiveContainer on a connected iPhone and verify its
 Apple Developer Portal provisioning profile (HealthKit).
 
-Successor to the one-off capability-enable helper. The HEALTHKIT
-capability work is done; this tool is now READ-ONLY by construction:
-no bundleIdCapabilities POST/PATCH/DELETE, no certificate or App ID
-endpoints exist in this file. It dynamically discovers the installed
-LiveContainer (no hardcoded bundle/App ID record constants), resolves
-the exact Portal App ID, lists capabilities (ds2 proxy GET, xtool
-shape), downloads a fresh team profile, and validates it check by
-check. Authentication reuses BariStore's GrandSlam client library
-for the portal session only (interactive, SRP — password never sent,
-stored, or logged).
+One-command idempotent setup: the bare command discovers the
+installed LiveContainer (no hardcoded bundle/App ID record
+constants), resolves the exact Portal App ID, lists capabilities
+(ds2 proxy GET, xtool shape), creates HEALTHKIT **only if absent**
+(single POST, then re-listed for verification — never issued when
+already enabled), downloads a fresh team profile and validates it
+check by check. `--check`/`--dry-run` are strictly read-only and
+`--discover` needs no Apple login; no certificate/App-ID endpoints
+exist in this file. Authentication reuses BariStore's GrandSlam
+client library for the portal session only (interactive, SRP —
+password never sent, stored, or logged).
 
 Four states are reported separately and never conflated:
   1. Portal capability enabled?      (ds2 capability list)
@@ -22,13 +23,18 @@ Four states are reported separately and never conflated:
      entitlements when a device is used; NOT a direct Mach-O parse)
 
 CLI:
+  (none)                   automatic setup: discover + create HEALTHKIT
+                           if missing + verify profile (normal use)
   --discover               device/IPA discovery only (no Apple login)
-  --check                  discover + portal resolve + profile verify (default)
+  --check                  discover + portal resolve + verify profile (read-only)
+  --dry-run                discover + capability list; report whether
+                           creation would be necessary (no writes)
   --udid UDID              select device explicitly
   --ipa PATH               fallback identity from an IPA's Info.plist
   --bundle-id ID           fallback signed bundle identifier
   --team TEAMID            Apple Developer team (default FW3Q33UC49)
   --out-profile PATH       where to save the fetched profile
+                           (default: unique timestamped /tmp file)
   --overwrite              permit replacing an existing --out-profile file
   --expect-appid-id ID     optional assertion on the resolved record id
   --signing-serial SERIAL  optional repeated assertion: profile must
@@ -42,6 +48,7 @@ BariStore client code is located via $BARISTORE_SRC (default
 installed `idevice_id` / `ideviceinstaller` (XML plist output).
 """
 import argparse
+import copy
 import getpass
 import hashlib
 import json
@@ -59,7 +66,7 @@ DEFAULT_TEAM = "FW3Q33UC49"
 CAPABILITY_TYPE = "HEALTHKIT"
 DS2_BASE = "https://developerservices2.apple.com/services/"
 BUNDLE_ID_CAPABILITIES_PATH = "v1/bundleIdCapabilities"
-DEFAULT_OUT_PROFILE = "/tmp/opencode/livecontainer-healthkit.mobileprovision"
+DEFAULT_OUT_PROFILE_PREFIX = "/tmp/opencode/livecontainer-healthkit-"
 
 
 class DiscoveryError(Exception):
@@ -277,6 +284,43 @@ def ds2_proxy_get(http, make_headers, team_id, path, params=None):
     team_q = urllib.parse.urlencode({"teamId": team_id})
     query = f"{query}&{team_q}" if query else team_q
     body = {"urlEncodedQueryParams": query}
+    r = http.post(DS2_BASE + path, headers=headers,
+                  body=json.dumps(body).encode())
+    raw = r.read()
+    try:
+        parsed = json.loads(raw) if raw else None
+    except ValueError:
+        parsed = None
+    return r.status, parsed, raw
+
+
+def create_payload(app_id_id):
+    """Fastlane `post_bundle_id_capability` body (teamId is injected
+    by the proxy layer, exactly as Fastlane's proxy_post does).
+    Only ever sent by the automatic setup flow when HEALTHKIT is
+    confirmed absent — never by --check/--dry-run/--discover."""
+    return {
+        "data": {
+            "type": "bundleIdCapabilities",
+            "attributes": {"capabilityType": CAPABILITY_TYPE, "settings": []},
+            "relationships": {
+                "bundleId": {"data": {"type": "bundleIds", "id": app_id_id}},
+                "capability": {
+                    "data": {"type": "capabilities", "id": CAPABILITY_TYPE}
+                },
+            },
+        }
+    }
+
+
+def ds2_proxy_post(http, make_headers, team_id, path, payload):
+    """xtool ds2 POST (also Fastlane proxy_post): attributes.teamId.
+    Returns (status, parsed_json_or_None, raw_bytes)."""
+    body = copy.deepcopy(payload)
+    body["data"]["attributes"]["teamId"] = team_id
+    headers = make_headers()
+    _set_header(headers, "Content-Type", "application/vnd.api+json")
+    _set_header(headers, "Accept", "application/vnd.api+json")
     r = http.post(DS2_BASE + path, headers=headers,
                   body=json.dumps(body).encode())
     raw = r.read()
@@ -572,96 +616,114 @@ def run_discover(args, deps, out=print):
     return 0
 
 
-def run_check(args, deps, out=print):
-    """deps: list_devices, list_apps, read_ipa_identity, portal, http,
-    make_headers, parse_profile (der_bytes -> (profile, cert_infos)),
-    now_fn. portal/http are only touched after discovery succeeds."""
-    portal = deps["portal"]
+def _resolve_out_path(args, deps):
+    if args.out_profile:
+        return args.out_profile
+    stamp = deps["now_fn"]().strftime("%Y%m%dT%H%M%SZ")
+    return f"{DEFAULT_OUT_PROFILE_PREFIX}{stamp}.mobileprovision"
+
+
+def _do_discovery(args, deps, out):
+    """Returns (signed_id, device_app, udid) or None after ABORT print."""
     try:
         signed_id, _src, device_app, udid_used, evidence = _discover_identity(args, deps, out)
     except DiscoveryError as e:
         out(f"ABORT: {e}")
-        return 2
+        return None
     out("Discovery report:")
     out(f"  device: {udid_used or '(none - fallback mode)'}")
     for line in evidence:
         out(f"  {line}")
     out(f"  signed bundle id: {signed_id}")
+    return signed_id, device_app, udid_used
 
+
+def _resolve_portal(args, deps, signed_id, out):
+    """Exact Portal App ID resolution. Returns app or None (ABORT printed)."""
+    portal = deps["portal"]
     team_ids = [t.id for t in portal.teams()]
     out(f"Teams visible: {team_ids}")
     if args.team not in team_ids:
         out(f"ABORT: selected team {args.team} not visible; refusing to select another team")
-        return 2
-
+        return None
     matches = [a for a in portal.app_ids(args.team) if a.identifier == signed_id]
     if len(matches) != 1:
         out(f"ABORT: expected exactly one Portal App ID for {signed_id}, found {len(matches)}")
-        return 2
+        return None
     app = matches[0]
     out(f"Resolved Portal App ID: id={app.id} identifier={app.identifier} name={app.name}")
     if args.expect_appid_id and app.id != args.expect_appid_id:
         out(f"ABORT: resolved id {app.id} != expected {args.expect_appid_id}")
-        return 2
+        return None
+    return app
 
-    out_path = args.out_profile
+
+def _guard_out_path(args, deps, out):
+    out_path = _resolve_out_path(args, deps)
     if os.path.exists(out_path) and not args.overwrite:
         out(f"ABORT: output profile exists: {out_path} (pass --overwrite to replace)")
-        return 2
+        return None
+    return out_path
 
-    # Layer 1: portal capability state (read-only list).
+
+def _list_capabilities(args, deps, app, out):
+    """Layer 1: ds2 capability list (read-only). Returns
+    ENABLED / NOT ENABLED / UNKNOWN."""
     path = bundle_capabilities_path(app.id)
     status_code, parsed, raw = ds2_proxy_get(deps["http"], deps["make_headers"], args.team, path)
     out(f"GET bundleIdCapabilities (ds2 proxy) -> HTTP {status_code}")
-    layer1 = "UNKNOWN"
     if status_code >= 400 or parsed is None:
         out(f"  capability list unavailable: {raw[:300]!r}")
-    else:
-        caps = parse_capabilities(parsed.get("data") or [])
-        for cap in caps:
-            enabled_s = "omitted" if cap["enabled"] is None else str(cap["enabled"]).lower()
-            out(f"  capability: type={cap['type']} (via {cap['type_source']}) "
-                f"enabled={enabled_s} id={cap['id']} "
-                f"attributes={json.dumps(cap['attributes'], sort_keys=True)}")
-        layer1 = "ENABLED" if healthkit_present(caps) else "NOT ENABLED"
+        return "UNKNOWN"
+    caps = parse_capabilities(parsed.get("data") or [])
+    for cap in caps:
+        enabled_s = "omitted" if cap["enabled"] is None else str(cap["enabled"]).lower()
+        out(f"  capability: type={cap['type']} (via {cap['type_source']}) "
+            f"enabled={enabled_s} id={cap['id']} "
+            f"attributes={json.dumps(cap['attributes'], sort_keys=True)}")
+    if not caps:
+        out("  (no capabilities listed)")
+    return "ENABLED" if healthkit_present(caps) else "NOT ENABLED"
 
-    # Layer 2: freshly downloaded profile, independently parsed.
+
+def _fetch_and_validate(args, deps, app, signed_id, udid_used, out_path, out):
+    """Layer 2: download fresh profile + independent validation.
+    Returns True iff CMS ok and every required check PASS."""
+    portal = deps["portal"]
     out("\nDownloading provisioning profile (QH65B2 team profile)...")
     try:
         der_bytes = portal.profile(args.team, app)
     except Exception as e:
         out(f"FAIL  profile download: {e}")
-        return 1
+        return False
     with open(out_path, "wb") as f:
         f.write(der_bytes)
-    out(f"Saved profile to {out_path} ({len(der_bytes)} bytes, sha256={hashlib.sha256(der_bytes).hexdigest()})")
+    out(f"Saved profile to {out_path} ({len(der_bytes)} bytes, "
+        f"sha256={hashlib.sha256(der_bytes).hexdigest()})")
     try:
         profile, cert_infos = deps["parse_profile"](der_bytes)
         cms_ok = True
     except Exception as e:
         out(f"FAIL  cms_unwrap: {e}")
         profile, cert_infos, cms_ok = {}, [], False
-
-    checks = []
     if cms_ok:
         ctx = {"team_id": args.team, "signed_bundle_id": signed_id,
                "udid": udid_used, "now": deps["now_fn"](),
                "expect_serials": set(args.signing_serial or [])}
         checks = validate_profile(profile, cert_infos, ctx)
-    else:
-        checks = [("cms_unwrap", "FAIL", "profile CMS could not be unwrapped/parsed")]
-    if cms_ok:
         out(f"Profile: name={profile.get('Name')} uuid={profile.get('UUID')} "
             f"created={profile.get('CreationDate')} expires={profile.get('ExpirationDate')}")
         for ci in cert_infos:
             out(f"  cert sha1={ci.get('sha1')} serial={ci.get('serial')}")
+    else:
+        checks = [("cms_unwrap", "FAIL", "profile CMS could not be unwrapped/parsed")]
     out("\nProfile checks:")
     for name, status, detail in checks:
         out(f"  {status:7s} {name}: {detail}")
-    layer2_ok = cms_ok and profile_overall_ok(checks, udid_used is not None)
+    return cms_ok and profile_overall_ok(checks, udid_used is not None)
 
-    # Layers 3+4: SideStore selection is not observable from the host;
-    # installed signature is device-reported metadata only.
+
+def _print_layers(layer1, layer2_ok, device_app, out):
     ent_device = (device_app or {}).get("Entitlements") or {}
     if device_app is None:
         layer4 = "UNKNOWN (no device metadata)"
@@ -675,12 +737,107 @@ def run_check(args, deps, out=print):
     out("  3. SideStore selected this profile: UNKNOWN (on-device state; "
         "check SideStore assigned-profile UI — see recon doc)")
     out(f"  4. Installed executable signature: {layer4}")
+    return layer1 == "ENABLED" and layer2_ok
 
-    if layer1 == "ENABLED" and layer2_ok:
+
+def run_check(args, deps, out=print):
+    """deps: list_devices, list_apps, read_ipa_identity, portal, http,
+    make_headers, parse_profile (der_bytes -> (profile, cert_infos)),
+    now_fn. portal/http are only touched after discovery succeeds."""
+    disc = _do_discovery(args, deps, out)
+    if disc is None:
+        return 2
+    signed_id, device_app, udid_used = disc
+    app = _resolve_portal(args, deps, signed_id, out)
+    if app is None:
+        return 2
+    out_path = _guard_out_path(args, deps, out)
+    if out_path is None:
+        return 2
+
+    # Layer 1: portal capability state (read-only list).
+    layer1 = _list_capabilities(args, deps, app, out)
+
+    # Layer 2: freshly downloaded profile, independently parsed.
+    layer2_ok = _fetch_and_validate(args, deps, app, signed_id, udid_used, out_path, out)
+
+    if _print_layers(layer1, layer2_ok, device_app, out):
         out("\nOVERALL: PASS (portal capability enabled + profile verified)")
         return 0
     out("\nOVERALL: FAIL (a required layer is not satisfied)")
     return 1
+
+
+def run_setup(args, deps, out=print):
+    """Automatic idempotent HEALTHKIT setup (the bare command).
+
+    Creates the capability only when the ds2 list proves it absent,
+    then re-lists to verify before downloading/validating a fresh
+    profile. Never creates when already enabled; never touches any
+    other App ID/capability/team."""
+    disc = _do_discovery(args, deps, out)
+    if disc is None:
+        return 2
+    signed_id, device_app, udid_used = disc
+    app = _resolve_portal(args, deps, signed_id, out)
+    if app is None:
+        return 2
+    out_path = _guard_out_path(args, deps, out)
+    if out_path is None:
+        return 2
+
+    layer1 = _list_capabilities(args, deps, app, out)
+    if layer1 == "UNKNOWN":
+        out("ABORT: capability list failed; refusing to create blind")
+        return 1
+    if layer1 == "ENABLED":
+        out("HEALTHKIT already enabled - skipping creation (idempotent).")
+    else:
+        out("HEALTHKIT absent - creating it (authorized automatic setup)...")
+        status_code, parsed, raw = ds2_proxy_post(
+            deps["http"], deps["make_headers"], args.team,
+            BUNDLE_ID_CAPABILITIES_PATH, create_payload(app.id))
+        out(f"POST bundleIdCapabilities (ds2 proxy) -> HTTP {status_code}")
+        if status_code not in (200, 201):
+            out(f"  create refused: {raw[:400]!r} (re-checking by GET anyway)")
+        else:
+            created = (parsed or {}).get("data") or {}
+            out(f"  created capability instance: id={created.get('id')} "
+                f"type={created.get('type')}")
+        layer1 = _list_capabilities(args, deps, app, out)
+        if layer1 != "ENABLED":
+            out("FAIL  post-creation verification GET does not show HEALTHKIT enabled")
+            _print_layers(layer1, False, device_app, out)
+            return 1
+        out("HEALTHKIT confirmed enabled by verification GET.")
+
+    layer2_ok = _fetch_and_validate(args, deps, app, signed_id, udid_used, out_path, out)
+    if _print_layers(layer1, layer2_ok, device_app, out):
+        out("\nOVERALL: PASS (portal capability enabled + profile verified)")
+        return 0
+    out("\nOVERALL: FAIL (a required layer is not satisfied)")
+    return 1
+
+
+def run_dry_run(args, deps, out=print):
+    """Discovery + capability list only: reports whether creation
+    would be necessary. No profile fetch, no POST, no writes."""
+    disc = _do_discovery(args, deps, out)
+    if disc is None:
+        return 2
+    signed_id, _device_app, _udid = disc
+    app = _resolve_portal(args, deps, signed_id, out)
+    if app is None:
+        return 2
+    layer1 = _list_capabilities(args, deps, app, out)
+    if layer1 == "UNKNOWN":
+        out("DRY RUN: capability state UNKNOWN (list failed); nothing was changed")
+        return 1
+    if layer1 == "ENABLED":
+        out("DRY RUN: HEALTHKIT already enabled - no creation would be performed.")
+    else:
+        out("DRY RUN: HEALTHKIT absent - setup would create it. Nothing was changed.")
+    return 0
 
 
 # ---------------------------------------------------------------------
@@ -693,14 +850,17 @@ def build_parser():
     mode.add_argument("--discover", action="store_true",
                       help="device/IPA discovery only (no Apple login)")
     mode.add_argument("--check", action="store_true",
-                      help="discover + resolve Portal App ID + verify profile (default)")
+                      help="explicitly read-only: discover + resolve + verify profile (never creates)")
+    mode.add_argument("--dry-run", action="store_true",
+                      help="discover + capability list only; show whether creation would be necessary")
     ap.add_argument("--udid", help="explicit iOS device UDID")
     ap.add_argument("--ipa", help="fallback: IPA path for bundle identity")
     ap.add_argument("--bundle-id", help="fallback: known signed bundle identifier")
     ap.add_argument("--team", default=DEFAULT_TEAM,
                     help=f"Apple Developer team id (default {DEFAULT_TEAM})")
-    ap.add_argument("--out-profile", default=DEFAULT_OUT_PROFILE,
-                    help="where to save the fetched profile")
+    ap.add_argument("--out-profile", default=None,
+                    help="where to save the fetched profile "
+                         "(default: unique timestamped file under /tmp/opencode/)")
     ap.add_argument("--overwrite", action="store_true",
                     help="permit replacing an existing --out-profile file")
     ap.add_argument("--expect-appid-id",
@@ -763,7 +923,11 @@ def main(argv=None):
         "parse_profile": parse_profile_der,
         "now_fn": lambda: datetime.now(timezone.utc),
     })
-    return run_check(args, deps)
+    if args.dry_run:
+        return run_dry_run(args, deps)
+    if args.check:
+        return run_check(args, deps)
+    return run_setup(args, deps)  # bare command: automatic idempotent setup
 
 
 if __name__ == "__main__":

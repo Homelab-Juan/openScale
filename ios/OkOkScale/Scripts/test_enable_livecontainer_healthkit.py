@@ -73,21 +73,35 @@ def _header(headers, name):
     return None
 
 
-class FakeHTTP:
-    """Records requests. Only the proxy-GET list route is served;
-    any capability-create POST is recorded as a mutation."""
+PRESENT_BODY = {"data": [
+    {"id": "HDCBSXJV7T_HEALTHKIT",
+     "attributes": {"capabilityType": "HEALTHKIT", "enabled": True}}]}
 
-    def __init__(self, caps_body=None, caps_status=200):
+
+class FakeHTTP:
+    """Records requests and serves a stateful capability list:
+    a successful create POST flips the list to HEALTHKIT-present
+    (unless flip_on_post=False, simulating unverifiable creation)."""
+
+    def __init__(self, caps_body=None, caps_status=200, create_status=201,
+                 flip_on_post=True):
         self.calls = []
-        self.caps_body = caps_body if caps_body is not None else {"data": [
-            {"id": "HDCBSXJV7T_HEALTHKIT",
-             "attributes": {"capabilityType": "HEALTHKIT", "enabled": True}}]}
+        self.caps_body = caps_body if caps_body is not None else {
+            "data": [dict(PRESENT_BODY["data"][0])]}
         self.caps_status = caps_status
+        self.create_status = create_status
+        self.flip_on_post = flip_on_post
 
     def post(self, url, headers=None, body=None, **_kw):
         self.calls.append((url, dict(headers or {}), body or b""))
         if url == CREATE_URL:
-            return FakeResponse(201, {"data": {"id": "should-not-happen"}})
+            if 200 <= self.create_status < 300 and self.flip_on_post:
+                self.caps_body = {"data": [dict(PRESENT_BODY["data"][0])]}
+            body = ({"data": {"id": "HDCBSXJV7T_HEALTHKIT",
+                              "type": "bundleIdCapabilities"}}
+                    if 200 <= self.create_status < 300
+                    else {"errors": [{"title": "create failed"}]})
+            return FakeResponse(self.create_status, body)
         if "/bundleIdCapabilities" in url:
             return FakeResponse(self.caps_status, self.caps_body)
         raise AssertionError(f"unexpected URL: {url}")
@@ -194,6 +208,26 @@ def run_check(argv, deps, out_profile=None):
     with redirect_stdout(buf):
         rc = mod.run_check(make_args(*argv), deps)
     return rc, buf.getvalue(), out_profile
+
+
+def run_setup(argv, deps, out_profile=None):
+    if out_profile is None:
+        fd, out_profile = tempfile.mkstemp(suffix=".mobileprovision")
+        import os
+        os.close(fd)
+        os.unlink(out_profile)
+    argv = list(argv) + ["--out-profile", out_profile]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = mod.run_setup(make_args(*argv), deps)
+    return rc, buf.getvalue(), out_profile
+
+
+def run_dry(argv, deps):
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = mod.run_dry_run(make_args(*argv), deps)
+    return rc, buf.getvalue()
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -416,6 +450,169 @@ class CheckFlowTests(unittest.TestCase):
         self.assertEqual(rc, 1)  # layer 1 NOT ENABLED -> overall FAIL
         self.assertIn("Portal HEALTHKIT capability: NOT ENABLED", out)
         self.assertEqual(http.mutations(), [])
+
+
+ABSENT_BODY = {"data": [
+    {"id": "HDCBSXJV7T_APP_GROUPS", "attributes": {"enabled": True}}]}
+
+
+class SetupFlowTests(unittest.TestCase):
+    def _deps(self, http, portal=None):
+        return check_deps([UDID1], {UDID1: [lc_app()]},
+                          portal=portal or FakePortal(), http=http)
+
+    def test_setup_already_enabled_skips_post(self):
+        http = FakeHTTP()  # HEALTHKIT present by default
+        portal = FakePortal()
+        rc, out, _p = run_setup([], self._deps(http, portal))
+        self.assertEqual(rc, 0)
+        self.assertEqual(http.mutations(), [])
+        self.assertIn("skipping creation", out)
+        self.assertEqual(portal.profile_calls, 1)
+
+    def test_setup_missing_creates_once_and_verifies(self):
+        http = FakeHTTP(caps_body={"data": []})
+        portal = FakePortal()
+        rc, out, _p = run_setup([], self._deps(http, portal))
+        self.assertEqual(rc, 0)
+        creates = http.mutations()
+        self.assertEqual(len(creates), 1)
+        url, headers, body = creates[0]
+        self.assertEqual(url, CREATE_URL)
+        payload = json.loads(body)
+        self.assertEqual(payload["data"]["attributes"]["capabilityType"], "HEALTHKIT")
+        self.assertEqual(payload["data"]["attributes"]["teamId"], TEAM)
+        self.assertEqual(payload["data"]["relationships"]["bundleId"]["data"]["id"],
+                         "HDCBSXJV7T")
+        self.assertIn("confirmed enabled by verification GET", out)
+        self.assertEqual(portal.profile_calls, 1)
+
+    def test_setup_post_failure_no_false_success(self):
+        http = FakeHTTP(caps_body={"data": []}, create_status=500, flip_on_post=False)
+        portal = FakePortal()
+        rc, _o, _p = run_setup([], self._deps(http, portal))
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(http.mutations()), 1)  # attempted once
+        self.assertEqual(portal.profile_calls, 0)  # never proceeded to profile
+
+    def test_setup_unverified_creation_fails(self):
+        http = FakeHTTP(caps_body={"data": []}, create_status=201, flip_on_post=False)
+        portal = FakePortal()
+        rc, _o, _p = run_setup([], self._deps(http, portal))
+        self.assertEqual(rc, 1)
+        self.assertEqual(portal.profile_calls, 0)
+
+    def test_setup_duplicate_appid_aborts_without_mutation(self):
+        dup = SimpleNamespace(id="DUP1", identifier=SIGNED, name="LiveContainer")
+        portal = FakePortal(apps=[dup, SimpleNamespace(
+            id="DUP2", identifier=SIGNED, name="LiveContainer")])
+        http = FakeHTTP(caps_body={"data": []})
+        rc, _o, _p = run_setup([], self._deps(http, portal))
+        self.assertEqual(rc, 2)
+        self.assertEqual(http.calls, [])
+
+    def test_setup_wrong_team_aborts_without_mutation(self):
+        portal = FakePortal(team_ids=["OTHERTEAM1"])
+        http = FakeHTTP(caps_body={"data": []})
+        rc, _o, _p = run_setup([], self._deps(http, portal))
+        self.assertEqual(rc, 2)
+        self.assertEqual(http.calls, [])
+
+    def test_setup_discovery_conflict_aborts_without_mutation(self):
+        http = FakeHTTP(caps_body={"data": []})
+        deps = self._deps(http)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = mod.run_setup(
+                make_args("--bundle-id", "com.other.app",
+                          "--out-profile", "/tmp/opencode/dry-setup-test.mobileprovision"),
+                deps)
+        self.assertEqual(rc, 2)
+        self.assertEqual(http.calls, [])
+
+    def test_dry_run_absent_never_mutates(self):
+        http = FakeHTTP(caps_body={"data": []})
+        portal = FakePortal()
+        rc, out = run_dry(["--dry-run"], self._deps(http, portal))
+        self.assertEqual(rc, 0)
+        self.assertEqual(http.mutations(), [])
+        self.assertEqual(portal.profile_calls, 0)
+        self.assertIn("would create", out)
+
+    def test_dry_run_present_no_mutation(self):
+        http = FakeHTTP()
+        portal = FakePortal()
+        rc, out = run_dry(["--dry-run"], self._deps(http, portal))
+        self.assertEqual(rc, 0)
+        self.assertEqual(http.mutations(), [])
+        self.assertEqual(portal.profile_calls, 0)
+        self.assertIn("already enabled", out)
+
+    def test_default_command_is_setup_mode(self):
+        args = mod.build_parser().parse_args([])
+        self.assertFalse(args.discover)
+        self.assertFalse(args.check)
+        self.assertFalse(args.dry_run)
+
+    def test_main_default_routes_to_setup_check_routes_to_check(self):
+        import sys
+        import types as _types
+        from unittest import mock
+
+        calls = []
+        real_setup, real_check = mod.run_setup, mod.run_check
+
+        def fake_setup(args, deps, out=print):
+            calls.append("setup")
+            return 0
+
+        def fake_check(args, deps, out=print):
+            calls.append("check")
+            return 0
+
+        # Fake BariStore modules (login + Portal), restored afterwards.
+        saved = {k: sys.modules.get(k) for k in
+                 ["baristore", "baristore.apple", "baristore.apple.gsa",
+                  "baristore.apple.portal", "baristore.store"]}
+        pkg = _types.ModuleType("baristore")
+        pkg.__path__ = []
+        apple_pkg = _types.ModuleType("baristore.apple")
+        apple_pkg.__path__ = []
+        gsa_fake = _types.ModuleType("baristore.apple.gsa")
+        http_fake = FakeHTTP()
+        portal_fake = FakePortal()
+        gsa_fake.login = lambda *a, **k: (SimpleNamespace(http=http_fake),
+                                          SimpleNamespace())
+        portal_fake_mod = _types.ModuleType("baristore.apple.portal")
+        portal_fake_mod.Portal = lambda gs, account: portal_fake
+        portal_fake._headers = lambda: {}
+        store_fake = _types.ModuleType("baristore.store")
+        store_fake.client = lambda: None
+        apple_pkg.gsa = gsa_fake
+        apple_pkg.portal = portal_fake_mod
+        pkg.apple = apple_pkg
+        sys.modules.update({"baristore": pkg, "baristore.apple": apple_pkg,
+                            "baristore.apple.gsa": gsa_fake,
+                            "baristore.apple.portal": portal_fake_mod,
+                            "baristore.store": store_fake})
+        try:
+            with mock.patch.object(mod, "run_setup", fake_setup), \
+                    mock.patch.object(mod, "run_check", fake_check), \
+                    mock.patch("builtins.input", return_value="user@example.com"), \
+                    mock.patch.object(mod.getpass, "getpass", return_value="pw"):
+                self.assertEqual(mod.main([]), 0)
+                self.assertEqual(calls, ["setup"])  # bare command = automatic setup
+                calls.clear()
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(mod.main(["--check"]), 0)
+                self.assertEqual(calls, ["check"])
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+            mod.run_setup, mod.run_check = real_setup, real_check
 
 
 if __name__ == "__main__":
