@@ -439,3 +439,63 @@ Recommendation: run with `BARISTORE_HOME=/tmp/opencode/baristore-state`
 as documented, and delete that directory after Milestone 2
 completes (it holds anisette identity blobs; harmless but useless
 afterwards). Never copy it into the repository.
+
+## Failure + correction (2026-12-14 `--show-profile` run)
+
+First live run outcome: SRP login + 2FA succeeded, team
+`FW3Q33UC49` found, App ID `HDCBSXJV7T` /
+`com.kdt.livecontainer.FW3Q33UC49` matched — then the direct ds2
+`GET /services/v1/bundleIds/{id}/bundleIdCapabilities` returned
+**HTTP 403, resultCode 3050 "Please select a team."** Root cause:
+the script mixed BariStore's QH65B2 API (teamId in plist body —
+worked) with a raw v1 call carrying no team selection. **No portal
+mutation occurred**: the run stopped at the failing list call,
+before any create prompt or POST.
+
+Two further defects found in review of the same script:
+1. `--show-profile` with HEALTHKIT absent fell through to the
+   ENABLE confirmation + create POST (missing `return` after the
+   report-only branch) — read-only mode was not actually read-only.
+2. The v1 transport itself was wrong for GrandSlam web-session
+   auth (above).
+
+### Correction (Fastlane-verified proxy mechanism)
+
+Canonical script now lives at
+`ios/OkOkScale/Scripts/enable-livecontainer-healthkit.py` (the
+`/tmp` copy is synced from it). v1 calls now follow Fastlane
+spaceship `Provisioning::Client` exactly:
+
+- Host: `https://developer.apple.com/services-account/`
+- GET list: POST to `v1/bundleIds/{id}/bundleIdCapabilities` with
+  JSON body `{"urlEncodedQueryParams": "", "teamId": "FW3Q33UC49"}`,
+  headers `Content-Type: application/vnd.api+json`,
+  `X-HTTP-Method-Override: GET`, `X-Requested-With: XMLHttpRequest`.
+- POST create: POST to `v1/bundleIdCapabilities` with the JSON:API
+  payload (`capabilityType: "HEALTHKIT"`, `settings: []`, bundleId +
+  capability relationships — fastlane/xtool shape, three sources
+  agree on `"HEALTHKIT"`) mutated by the proxy layer to add
+  `data.attributes.teamId`.
+
+Auth headers remain BariStore Portal's GrandSlam web-session set
+(GS token + anisette), proven by the QH65B2 calls in the same run.
+Response parsing handles both session shapes (JWT
+`attributes.capabilityType`; web-session type-as-id-suffix, per
+Fastlane's `BundleIdCapability#is_type?`).
+
+### Read-only guarantees (structural + tested)
+
+`run()` is dependency-injected; the create call exists only inside
+the `--enable` branch, after exact-`ENABLE` confirmation.
+`--enable`/`--show-profile` are mutually exclusive (argparse).
+Default and `--show-profile` modes cannot reach it. Mocked tests
+(`Scripts/test_enable_livecontainer_healthkit.py`, 12 tests, no
+network): show-profile/default with HEALTHKIT absent send zero
+creates; wrong confirmation sends zero; confirmed `--enable`
+sends exactly one create with teamId in attributes and correct
+proxy headers; teamId present in GET proxy body; App ID/team
+mismatches abort with zero v1 calls; GET failure short-circuits
+before any prompt/mutation; web-session capability shape counts
+as present. All pass. The fixed script was **not** run against
+the live API in this milestone; no credentials were entered by
+the agent and `/tmp/opencode/baristore-state` was left intact.
