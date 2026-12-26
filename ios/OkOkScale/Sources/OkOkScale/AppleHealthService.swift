@@ -56,10 +56,14 @@ struct AppleHealthService {
         }
     }
 
-    /// Ask for access to the mapped metrics only: write (share) for
-    /// export, plus read of those same types so a deleted weigh-in's
-    /// samples can be found and removed from HealthKit again (the
-    /// app never reads health data for display or export decisions).
+    /// Ask for **write-only** access to the mapped metrics. Nothing
+    /// is ever requested for reading (`read: []`): deletion uses
+    /// `deleteObjects(of:predicate:)` with an external-UUID metadata
+    /// predicate, which removes only samples this app previously
+    /// saved and does not require read authorization. Requesting read
+    /// here crashes on iOS unless `NSHealthShareUsageDescription` is
+    /// present in the executing app's Info.plist (observed inside
+    /// LiveContainer), and is unnecessary privilege.
     /// Returns the resulting share status (the completion's
     /// `success` only means the prompt finished).
     func requestAuthorization() async -> AppleHealthShareStatus {
@@ -71,7 +75,7 @@ struct AppleHealthService {
         guard !types.isEmpty else { return .unavailable }
 
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            HKHealthStore().requestAuthorization(toShare: types, read: types) { _, _ in
+            HKHealthStore().requestAuthorization(toShare: types, read: []) { _, _ in
                 continuation.resume()
             }
         }

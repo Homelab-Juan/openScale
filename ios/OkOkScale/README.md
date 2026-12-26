@@ -152,11 +152,10 @@ a real Recuerdos server with response-loss injection.
 Separate from the Recuerdos server sync above (that section is the
 application-server integration; this is Apple's on-device HealthKit).
 Opt-in in **Settings → Apple Health**: turning the toggle on requests
-write authorization for the mapped types plus read of those same
-types — read is used only to find this app's own samples (matched by
-the measurement UUID stored as external-UUID metadata) when a
-weigh-in is deleted; no health data is ever displayed or used for
-export decisions. Each weigh-in is exported only after
+**write-only** authorization for the mapped types (`read: []`); no
+health data is ever read back. Deleting a weigh-in removes only the
+samples this app previously saved, matched by the measurement UUID
+stored as external-UUID metadata (no read permission needed). Each weigh-in is exported only after
 `MeasurementFinalizer` has committed it to local history, with its
 original capture timestamp, and failures retry on the next
 launch/foreground without ever affecting the saved weigh-in or

@@ -243,7 +243,7 @@ struct ContentView: View {
                 if let message = model.appleHealthMessage {
                     Text(message).font(.caption).foregroundStyle(.orange)
                 }
-                Text("Writes each new weigh-in to Apple Health with its original time: weight, body-fat percentage (when measured) and lean body mass. Existing history is not backfilled, and weigh-ins are always saved on this device first. Deleting a weigh-in in History also removes its Apple Health samples (OkOkScale reads back only its own samples for that). This is separate from Recuerdos sync below.")
+                Text("Writes each new weigh-in to Apple Health with its original time: weight, body-fat percentage (when measured) and lean body mass. Existing history is not backfilled, and weigh-ins are always saved on this device first. Deleting a weigh-in in History also removes its Apple Health samples (only samples this app wrote for that weigh-in). This is separate from Recuerdos sync below.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
