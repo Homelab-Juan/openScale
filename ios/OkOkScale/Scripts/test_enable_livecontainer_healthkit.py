@@ -629,5 +629,31 @@ class SetupFlowTests(unittest.TestCase):
             mod.run_setup, mod.run_check = real_setup, real_check
 
 
+class AuthCompatibilityTests(unittest.TestCase):
+    def test_new_four_arg_login(self):
+        seen = []
+
+        def login4(email, password, ask, status):
+            seen.append(4)
+            return "gs", "account"
+
+        gsa = SimpleNamespace(login=login4)
+        self.assertEqual(mod.call_gsa_login(gsa, "u@e.com", "pw", None, None, "client"),
+                         ("gs", "account"))
+        self.assertEqual(seen, [4])
+
+    def test_legacy_five_arg_login(self):
+        seen = []
+
+        def login5(email, password, ask, status, client):
+            seen.append(client)
+            return "gs", "account"
+
+        gsa = SimpleNamespace(login=login5)
+        self.assertEqual(mod.call_gsa_login(gsa, "u@e.com", "pw", None, None, "client"),
+                         ("gs", "account"))
+        self.assertEqual(seen, ["client"])
+
+
 if __name__ == "__main__":
     unittest.main()

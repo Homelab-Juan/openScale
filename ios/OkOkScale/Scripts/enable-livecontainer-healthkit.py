@@ -924,6 +924,15 @@ def _status(msg):
     print(f"... {msg}")
 
 
+def call_gsa_login(gsa, email, password, ask, status, store_client):
+    """Compatibility wrapper: BariStore 1.6.9's gsa.login takes 4
+    args (no store_client); older versions accepted 5."""
+    import inspect
+    if len(inspect.signature(gsa.login).parameters) >= 5:
+        return gsa.login(email, password, ask, status, store_client)
+    return gsa.login(email, password, ask, status)
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     device_deps = {
@@ -949,7 +958,7 @@ def main(argv=None):
     email = input("Apple ID email: ").strip()
     password = getpass.getpass("Apple ID password (hidden): ")
     print("Signing in to Apple (SRP; password is never sent or stored)...")
-    gs, account = gsa.login(email, password, cli_ask, _status, store_client)
+    gs, account = call_gsa_login(gsa, email, password, cli_ask, _status, store_client)
     del password
     print("Signed in.")
 
