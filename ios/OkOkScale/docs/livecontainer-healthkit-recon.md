@@ -818,6 +818,24 @@ database/profile assignments live in its a-Shell container and
 are not accessible from here (no host-side control of BariStore's
 profile selection).
 
+### BariStore `test` branch (1.7.0-alpha.2, `c0c0dcd`) sign-in fix
+
+A live `--target okokscale` run against 1.6.9 failed in SRP with
+`-20970 Your account information was entered incorrectly` before
+any portal call. Upstream `test` branch fixes exactly this: since
+2026-12-25 Apple answers password exchanges that name no app with
+`-20970` (issues 118/121; SideInstaller 2.7.1). 1.7.0-alpha.2 adds
+`APP = {"X-Apple-I-Client-Bundle-Id":
+"io.github.barismd.baristore", "X-Apple-Client-App-Name":
+"BariStore"}` to the SRP `init` and `complete` POSTs, reclassifies
+`-20970` as `UnknownAccount` (not `WrongPassword`), and retries
+`-29004` MISMATCH identities up to 20 times/server. `gsa.login`
+stays 4-arg and `Portal(gs, account)` unchanged, so our helper is
+compatible as-is via `BARISTORE_SRC` (checked out at
+`/tmp/opencode/baristore-test`; `--discover` smoke-tested). No
+credentials were entered during this inspection and no portal
+mutation occurred.
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via
