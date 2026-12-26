@@ -452,7 +452,7 @@ class CheckFlowTests(unittest.TestCase):
         # Four layers are reported distinctly; layer 3 stays UNKNOWN.
         for marker in ["1. Portal HEALTHKIT capability",
                        "2. Downloaded profile entitlements",
-                       "3. SideStore selected this profile: UNKNOWN",
+                       "3. Installer (BariStore/SideStore) selected this profile: UNKNOWN",
                        "4. Installed executable signature"]:
             self.assertIn(marker, out)
 

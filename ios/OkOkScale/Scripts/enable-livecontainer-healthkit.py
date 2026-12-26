@@ -771,8 +771,9 @@ def _print_layers(layer1, layer2_ok, device_app, out):
     out("\nLayered verdict:")
     out(f"  1. Portal HEALTHKIT capability: {layer1}")
     out(f"  2. Downloaded profile entitlements: {'OK' if layer2_ok else 'NOT OK'}")
-    out("  3. SideStore selected this profile: UNKNOWN (on-device state; "
-        "check SideStore assigned-profile UI — see recon doc)")
+    out("  3. Installer (BariStore/SideStore) selected this profile: UNKNOWN "
+        "(on-device state; check the installer's profile/assigned-profile UI "
+        "— see recon doc)")
     out(f"  4. Installed executable signature: {layer4}")
     return layer1 == "ENABLED" and layer2_ok
 

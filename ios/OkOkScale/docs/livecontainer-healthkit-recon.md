@@ -836,6 +836,29 @@ compatible as-is via `BARISTORE_SRC` (checked out at
 credentials were entered during this inspection and no portal
 mutation occurred.
 
+### OkOkScale HEALTHKIT enablement (2026-12-26, user-run)
+
+With `BARISTORE_SRC=/tmp/opencode/baristore-test` (1.7.0-alpha.2),
+sign-in succeeded after ~6 identity attempts + 2FA. Dynamic
+discovery resolved the installed OkOkScale
+`XTL-FW3Q33UC49.com.juanr.okokscale.FW3Q33UC49` (BariStore
+installed) and the exact Portal App ID record **Y2ACV2DJ77**
+(dynamically — not hardcoded). Capability list showed only
+`INCREASED_MEMORY_LIMIT`; automatic setup issued exactly one POST
+creating `Y2ACV2DJ77_HEALTHKIT` (HTTP 201), re-listed to confirm
+HEALTHKIT enabled, then downloaded and validated a fresh profile
+`c677520f-c99b-47f1-90cb-042bdd55b38d` (independently re-parsed
+from DER: healthkit trio + increased-memory-limit + team/app-id,
+expires 2027-01-02, all three team certs incl. PJG2). **Layers 1
+and 2 PASS for OkOkScale**; layer 4 still ABSENT on the current
+installed executable — the crash-fixed unsigned IPA
+(`/tmp/opencode/OkOkScale-for-BariStore.ipa`, built via
+`xtool dev build --ipa` with Info.plist bundle id aligned to the
+installed one) now needs installing in BariStore so its signer
+embeds the fresh HealthKit profile. LiveContainer's App ID
+(`HDCBSXJV7T`) remains HealthKit-enabled and installed signature
+PRESENT.
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via
