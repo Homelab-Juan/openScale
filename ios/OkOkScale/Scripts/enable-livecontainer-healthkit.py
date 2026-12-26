@@ -134,13 +134,45 @@ def metadata_team(app):
     return None
 
 
-def find_livecontainer(apps, team_id):
-    """Classify LiveContainer candidates by strong→weak identity signals.
+TARGETS = {
+    "livecontainer": {
+        "label": "LiveContainer",
+        "alt_id": "com.kdt.livecontainer",
+    },
+    "okokscale": {
+        "label": "OkOkScale",
+        "alt_id": None,
+        # Canonical xtool bundle id, possibly with an xtool team prefix
+        # and/or a BariStore / SideStore-appended team suffix.
+        "bases": ("com.juanr.okokscale", "XTL-FW3Q33UC49.com.juanr.okokscale"),
+    },
+}
+
+
+def target_bundle_ids(target, team_id):
+    """Known signed/base bundle id shapes for a target (identity
+    hints, NOT App ID record ids)."""
+    spec = TARGETS[target]
+    bases = [spec["alt_id"]] if spec["alt_id"] else list(spec.get("bases", ()))
+    out = set()
+    for base in bases:
+        if not base:
+            continue
+        out.add(base)
+        out.add(f"{base}.{team_id}")
+    return out
+
+
+def find_app(apps, team_id, target="livecontainer"):
+    """Classify target-app candidates by strong→weak identity signals.
 
     Returns dict: {status: one|none|ambiguous, app, tier, evidence[],
     inconsistencies[], signed_ids[]}. Team-mismatched apps (metadata
     team present and != team_id) are excluded and recorded."""
-    signed_expected = f"{CANONICAL_ALT_ID}.{team_id}"
+    spec = TARGETS[target]
+    label = spec["label"]
+    signed_expected = normalize_signed(spec["alt_id"], team_id) if spec["alt_id"] else None
+    known = target_bundle_ids(target, team_id)
     tiers = {"strong": [], "medium": [], "weak": []}
     inconsistencies = []
     for app in apps:
@@ -149,27 +181,26 @@ def find_livecontainer(apps, team_id):
         bid = app.get("CFBundleIdentifier") or ""
         alt = app.get("ALTBundleIdentifier") or ""
         mteam = metadata_team(app)
-        is_candidate_shape = (alt == CANONICAL_ALT_ID or bid == signed_expected
-                              or bid == CANONICAL_ALT_ID)
-        if not is_candidate_shape:
+        if spec["alt_id"] and alt and alt != spec["alt_id"]:
+            inconsistencies.append(
+                f"{bid}: ALTBundleIdentifier={alt} != {spec['alt_id']} (excluded)")
+            continue
+        matched_base = bid in known
+        matched_alt = bool(spec["alt_id"]) and alt == spec["alt_id"]
+        if not (matched_base or matched_alt):
             continue
         if mteam is not None and mteam != team_id:
             inconsistencies.append(
                 f"{bid}: metadata team {mteam} != selected team {team_id} (excluded)")
             continue
-        evidence = []
-        if alt == CANONICAL_ALT_ID:
-            evidence.append(f"ALTBundleIdentifier={alt}")
-        if bid == signed_expected:
-            evidence.append(f"CFBundleIdentifier={bid}")
-        if mteam:
-            evidence.append(f"metadata team={mteam}")
-        if alt == CANONICAL_ALT_ID and bid == signed_expected:
+        # Strong: IDEnterprise/ALT identity + expected signed id (LC),
+        # or exact team-suffixed known base (BariStore installs).
+        is_strong = ((matched_alt and bid == signed_expected)
+                     or (matched_base and bid.endswith(f".{team_id}")))
+        if is_strong:
             tiers["strong"].append(app)
-        elif bid == signed_expected:
+        elif matched_base or matched_alt:
             tiers["medium"].append(app)
-        else:
-            tiers["weak"].append(app)
     for tier in ("strong", "medium", "weak"):
         found = tiers[tier]
         if len(found) == 1:
@@ -181,10 +212,15 @@ def find_livecontainer(apps, team_id):
             return {"status": "ambiguous", "app": None, "tier": tier,
                     "evidence": [],
                     "inconsistencies": inconsistencies + [
-                        f"{len(found)} LiveContainer candidates at tier '{tier}'"],
+                        f"{len(found)} {label} candidates at tier '{tier}'"],
                     "signed_ids": [a.get("CFBundleIdentifier") for a in found]}
     return {"status": "none", "app": None, "tier": None, "evidence": [],
             "inconsistencies": inconsistencies, "signed_ids": []}
+
+
+def find_livecontainer(apps, team_id):
+    """Backwards-compatible alias for the LiveContainer target."""
+    return find_app(apps, team_id, "livecontainer")
 
 
 def _evidence(app, team_id):
@@ -569,11 +605,12 @@ def _discover_identity(args, deps, out):
     if udids or args.udid:
         udid_used = select_udid(udids, args.udid)
         apps = deps["list_apps"](udid_used)
-        found = find_livecontainer(apps, args.team)
+        found = find_app(apps, args.team, args.target)
+        label = TARGETS[args.target]["label"]
         evidence.extend(f"inconsistency: {line}" for line in found["inconsistencies"])
         if found["status"] == "ambiguous":
             raise DiscoveryError(
-                f"ambiguous LiveContainer candidates at tier '{found['tier']}': "
+                f"ambiguous {label} candidates at tier '{found['tier']}': "
                 f"{found['signed_ids']}")
         if found["status"] == "one":
             device_app = found["app"]
@@ -581,11 +618,11 @@ def _discover_identity(args, deps, out):
                             + ", ".join(found["evidence"]))
             sources["device"] = device_app.get("CFBundleIdentifier")
         elif sources:
-            evidence.append(f"device {udid_used}: no LiveContainer candidate "
+            evidence.append(f"device {udid_used}: no {label} candidate "
                             "(continuing with fallback identity)")
         else:
             raise DiscoveryError(
-                f"no LiveContainer found on device {udid_used} "
+                f"no {label} found on device {udid_used} "
                 f"(team {args.team}); connect/install it or use --ipa/--bundle-id")
     elif not sources:
         raise DiscoveryError(
@@ -853,6 +890,8 @@ def build_parser():
                       help="explicitly read-only: discover + resolve + verify profile (never creates)")
     mode.add_argument("--dry-run", action="store_true",
                       help="discover + capability list only; show whether creation would be necessary")
+    ap.add_argument("--target", choices=sorted(TARGETS), default="livecontainer",
+                    help="app to discover and enable/check (default livecontainer)")
     ap.add_argument("--udid", help="explicit iOS device UDID")
     ap.add_argument("--ipa", help="fallback: IPA path for bundle identity")
     ap.add_argument("--bundle-id", help="fallback: known signed bundle identifier")

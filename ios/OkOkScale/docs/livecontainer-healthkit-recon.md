@@ -772,6 +772,52 @@ Layer 4 PRESENT is therefore no longer solely user-run evidence.
 LiveProcess direct inspection remains unavailable (inference
 only); the guest weigh-in below is the deciding test.
 
+## BariStore deployment switch (2026-12-26)
+
+Installation chain is now **iLoader → BariStore (on-device) →
+apps**, no SideStore. Current installed apps (device XML dump,
+`ideviceinstaller`, read-only):
+
+| Bundle ID | Version | HealthKit in device-reported signature |
+|---|---|---|
+| `com.kdt.livecontainer.FW3Q33UC49` | 3.8.16 (`main/8db9124`) | **PRESENT** (`healthkit=true`, `access=["health-records"]`, `background-delivery=true`) |
+| `XTL-FW3Q33UC49.com.juanr.okokscale.FW3Q33UC49` | 1.0.0 | **ABSENT** (increased-memory present) |
+| `com.google.ios.youtube.FW3Q33UC49` | 21.47.6 | ABSENT |
+| `com.google.ios.youtube` (App Store) | 21.51.1 | Apple-signed, untouched |
+
+BariStore source (`barismd/BariStore` **1.6.9**, `2fd0900`, cloned
+read-only): still **no HealthKit capability code** — only
+`INCREASED_MEMORY_LIMIT` via ds2 PATCH. Its signer copies profile
+entitlements verbatim (`install.py` / `sign/codesign.py`), reuses
+existing App IDs by exact identifier, and creates a new App ID with
+`original.TEAM` when needed. Note the installed OkOkScale bundle
+`XTL-FW3Q33UC49.com.juanr.okokscale.FW3Q33UC49`: BariStore took
+the xtool-named IPA and appended `.FW3Q33UC49`, so the exact
+Portal App ID for the BariStore install is
+`XTL-FW3Q33UC49.com.juanr.okokscale.FW3Q33UC49` — **distinct**
+from xtool's `XTL-FW3Q33UC49.com.juanr.okokscale` (which already
+has HEALTHKIT). Hence enabling HEALTHKIT on the BariStore-created
+App ID is required for the installed OkOkScale; LiveContainer's
+App ID (`com.kdt.livecontainer.FW3Q33UC49`) already has it.
+
+The helper was generalized with `--target {livecontainer,okokscale}`
+(default livecontainer) using dynamic identity tiers from device
+metadata (no hardcoded App ID record ids), keeping all ambiguity,
+conflict, team and overwrite guards. 40 mocked tests pass; live
+`--discover` confirmed both targets on the connected iPhone. Next
+user-run step: `enable-livecontainer-healthkit.py --target okokscale`
+to idempotently enable HEALTHKIT on OkOkScale's exact App ID and
+verify a fresh profile; then reinstall/refresh OkOkScale in
+BariStore so the fresh profile's entitlements reach the installed
+executable. BariStore refresh is profile-only when signed with its
+retained cert; a full install re-signs from the cached IPA —
+confirm the installed signature via `ideviceinstaller -l -o xml`
+afterwards. Note: `~/Documents/.baristore` on this Linux host is
+only the helper's anisette state; BariStore's actual on-device
+database/profile assignments live in its a-Shell container and
+are not accessible from here (no host-side control of BariStore's
+profile selection).
+
 ### ds2 probe result (user-run `--show-profile`, 2026-12-14)
 
 Success on transport: capability list returned **HTTP 200** via

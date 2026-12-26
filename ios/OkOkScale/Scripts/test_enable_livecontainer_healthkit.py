@@ -268,15 +268,29 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn("ambiguous", out)
 
     def test_alt_missing_falls_back_to_signed_id_tier(self):
+        # BariStore-signed LC has no ALTBundleIdentifier; signed id
+        # with team suffix is still a strong identity signal.
         found = mod.find_livecontainer([lc_app(alt=None)], TEAM)
         self.assertEqual(found["status"], "one")
-        self.assertEqual(found["tier"], "medium")
+        self.assertEqual(found["tier"], "strong")
 
-    def test_alt_mismatch_is_not_strong(self):
+    def test_alt_mismatch_is_excluded(self):
         found = mod.find_livecontainer([lc_app(alt="com.example.fake")], TEAM)
-        self.assertNotEqual(found["tier"], "strong")
-        # signed id still matches -> medium tier remains acceptable
+        self.assertEqual(found["status"], "none")
+        self.assertTrue(any("ALTBundleIdentifier" in s for s in found["inconsistencies"]))
+
+    def test_okokscale_discovery_baristore_id(self):
+        ok = {"CFBundleIdentifier": f"XTL-{TEAM}.com.juanr.okokscale.{TEAM}",
+              "CFBundleDisplayName": "OkOkScale",
+              "Entitlements": {"application-identifier":
+                               f"{TEAM}.XTL-{TEAM}.com.juanr.okokscale.{TEAM}",
+                               "com.apple.developer.team-identifier": TEAM}}
+        found = mod.find_app([other_app(), lc_app(), ok], TEAM, "okokscale")
         self.assertEqual(found["status"], "one")
+        self.assertEqual(found["tier"], "strong")
+        self.assertEqual(found["signed_ids"], [ok["CFBundleIdentifier"]])
+        # LiveContainer must not be picked up as OkOkScale.
+        self.assertEqual(mod.find_app([lc_app()], TEAM, "okokscale")["status"], "none")
 
     def test_team_mismatch_excluded(self):
         found = mod.find_livecontainer([lc_app(team="OTHERTEAM1")], TEAM)
